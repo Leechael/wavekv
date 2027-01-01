@@ -340,7 +340,8 @@ Usage:
   with empty deltas indicate silent divergence (the class of bug v1 cannot
   see). The response is automatic: log at error level, bump a counter the
   embedder can alarm on, and reset `peer_acks[peer]` and request the peer reset
-  theirs (a `reset_acks` hint flag in the envelope), forcing a full-delta
+  theirs (a `reset_acks` hint flag in the envelope, set on the request for every
+  page because the responder keeps no state between pages), forcing a full-delta
   exchange that converges the pair.
 - Both halves are load-bearing, and for different origins. Clearing
   `peer_acks[peer]` makes *our* next delta a full dump, repairing anything the

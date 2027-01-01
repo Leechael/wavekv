@@ -2475,6 +2475,128 @@ async fn repair_waits_for_the_configured_number_of_quiescent_rounds() {
     assert!(a.read().get("only-on-b").is_some());
 }
 
+/// A repair that needs several pages has to reset the responder's filter on each of them.
+/// Otherwise every page after the first is filtered by the very acks that were shown to be
+/// wrong, and a third node's entries behind the first page never arrive.
+///
+/// The second case loses a page of the first repair: the next one starts over.
+#[tokio::test]
+async fn a_repair_of_several_pages_resets_the_filter_on_each_of_them() {
+    use crate::admission::NodeConfig;
+    use crate::sync::{SyncConfig, SyncEnvelope, SyncMessage, SyncResponse};
+    use std::sync::Mutex;
+
+    #[derive(Clone)]
+    struct Recording {
+        link: DirectLink,
+        /// `(reset_acks, resume_from)` of every request.
+        requests: Arc<Mutex<Vec<(bool, Option<(NodeId, u64)>)>>>,
+        /// The request to lose, counted from 0.
+        lost: Option<usize>,
+    }
+
+    impl crate::sync::ExchangeInterface for Recording {
+        fn uuid(&self) -> Vec<u8> {
+            self.link.uuid()
+        }
+        async fn sync_to(
+            &self,
+            _n: &Node,
+            _p: NodeId,
+            _m: SyncMessage,
+        ) -> anyhow::Result<SyncResponse> {
+            anyhow::bail!("v2 only")
+        }
+        async fn sync_v2_to(
+            &self,
+            node: &Node,
+            peer: NodeId,
+            env: SyncEnvelope,
+        ) -> anyhow::Result<Option<SyncEnvelope>> {
+            let nth = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push((env.reset_acks, env.resume_from));
+                requests.len() - 1
+            };
+            anyhow::ensure!(Some(nth) != self.lost, "the connection broke");
+            self.link.sync_v2_to(node, peer, env).await
+        }
+    }
+
+    let quiescent = (false, None);
+    let repair = [
+        (true, None),
+        (true, Some((3, 2))),
+        (true, Some((3, 4))),
+        (true, Some((3, 6))),
+    ];
+    for (lost, rounds, expected) in [
+        // Two quiescent rounds arm the repair, the third carries it out.
+        (None, 3, [&[quiescent; 2], &repair[..]].concat()),
+        (
+            Some(4),
+            6,
+            [&[quiescent; 2], &repair[..3], &[quiescent; 2], &repair[..]].concat(),
+        ),
+    ] {
+        let store = Node::with_config(
+            2,
+            vec![1],
+            NodeConfig {
+                max_delta_entries: 2,
+                ..Default::default()
+            },
+        );
+        let mut from_3 = SyncEnvelope::new(3, uuid_for(3));
+        from_3.acks.insert(3, 7);
+        // A covers node 3's writes without holding them; B holds them.
+        let a = Node::new(1, vec![2]);
+        a.write()
+            .handle_envelope(from_3.clone(), uuid_for(1))
+            .unwrap();
+        from_3.entries = (1..=7)
+            .map(|seq| Entry::new_put(Metadata::new(3, seq, 1000), format!("k{seq}"), vec![]))
+            .collect();
+        store.write().handle_envelope(from_3, uuid_for(2)).unwrap();
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let sync = SyncManager::with_config(
+            a.clone(),
+            Recording {
+                link: DirectLink {
+                    me: 1,
+                    target: PeerEndpoint {
+                        manager: Arc::new(SyncManager::new(store.clone(), Answering(2))),
+                        node: store.clone(),
+                    },
+                },
+                requests: requests.clone(),
+                lost,
+            },
+            SyncConfig {
+                digest_check_rounds: 2,
+                ..Default::default()
+            },
+        );
+        for _ in 0..rounds {
+            sync.bootstrap().await.unwrap();
+        }
+
+        assert_eq!(
+            a.state_digest(),
+            store.state_digest(),
+            "the repair must deliver every page, got {} of 7 entries",
+            a.read().status().n_kvs
+        );
+        assert_eq!(*requests.lock().unwrap(), expected);
+
+        // The repair is over: the next round asks for nothing again.
+        sync.bootstrap().await.unwrap();
+        assert_eq!(requests.lock().unwrap().last(), Some(&quiescent));
+        assert_eq!(requests.lock().unwrap().len(), expected.len() + 1);
+    }
+}
+
 /// Divergence is only meaningful when *both* sides had nothing to send, and the two
 /// halves of that test are not interchangeable.
 ///
