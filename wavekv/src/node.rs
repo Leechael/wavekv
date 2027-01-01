@@ -1,3 +1,6 @@
+mod winners;
+
+use self::winners::entry_storage_bytes;
 use crate::admission::{Admission, NodeConfig};
 use crate::delta::compute_delta;
 use crate::digest::StateDigest;
@@ -171,13 +174,25 @@ struct SnapshotFile {
     core: CoreState,
 }
 
+/// The entries that a merge round has staged so far, one for each key.
+struct Winners {
+    entries: Vec<Entry>,
+    /// Position in `entries` for each staged key.
+    index: HashMap<String, usize>,
+}
+
+/// What staging an entry does to the size of the store.
+struct Change {
+    bytes: usize,
+    /// The size of whatever the entry displaces, absent when its key is new to both
+    /// the store and the batch.
+    replaced: Option<usize>,
+}
+
 /// The winners a merge round has decided so far, plus what they will cost the
 /// store, so that later entries in the same round are judged against them.
-#[derive(Default)]
 struct StagedBatch {
-    winners: Vec<Entry>,
-    /// Position in `winners` for each staged key.
-    index: HashMap<String, usize>,
+    winners: Winners,
     /// Entries that beat what was held, counted per decision rather than per
     /// key: two winners for one key are two merges, as they were when each was
     /// applied on its own.
@@ -190,35 +205,31 @@ struct StagedBatch {
 }
 
 impl StagedBatch {
-    fn winner(&self, key: &str) -> Option<&Entry> {
-        self.index.get(key).map(|at| &self.winners[*at])
+    fn new() -> Self {
+        Self {
+            winners: Winners::empty(),
+            decided: 0,
+            new_keys: 0,
+            bytes_delta: 0,
+        }
     }
 
-    /// Record a winner. `replaced` is the size of whatever it displaces, absent
-    /// when the key is new to both the store and this batch.
-    fn stage(&mut self, entry: Entry, replaced: Option<usize>) {
+    fn count(&mut self, change: Change) {
         self.decided += 1;
-        self.bytes_delta += entry_storage_bytes(&entry) as isize;
-        match replaced {
+        self.bytes_delta += change.bytes as isize;
+        match change.replaced {
             Some(bytes) => self.bytes_delta -= bytes as isize,
             None => self.new_keys += 1,
-        }
-        match self.index.get(&entry.key) {
-            Some(at) => self.winners[*at] = entry,
-            None => {
-                self.index.insert(entry.key.clone(), self.winners.len());
-                self.winners.push(entry);
-            }
         }
     }
 
     fn into_ops(self) -> Vec<StateOp> {
-        self.winners.into_iter().map(StateOp::Set).collect()
+        self.winners
+            .into_entries()
+            .into_iter()
+            .map(StateOp::Set)
+            .collect()
     }
-}
-
-fn entry_storage_bytes(entry: &Entry) -> usize {
-    entry.key.len() + entry.value.as_ref().map_or(0, Vec::len)
 }
 
 impl SnapshotFile {
@@ -490,8 +501,8 @@ impl NodeState {
             return Admission::Reject { reason };
         }
         // Capacity is only consulted for keys that would be newly created.
-        let known =
-            self.core.data().contains_key(&entry.key) || staged.winner(&entry.key).is_some();
+        let known = self.core.data().contains_key(&entry.key)
+            || staged.winners.winner(&entry.key).is_some();
         if !known {
             if let Admission::Reject { reason } = self.config.limits.check_capacity(
                 self.core.data().len() + staged.new_keys,
@@ -511,7 +522,7 @@ impl NodeState {
     /// Merge one entry under LWW. Returns whether local state changed.
     pub fn sync(&mut self, entry: Entry) -> Result<bool> {
         let now = Utc::now().timestamp_millis();
-        if let Admission::Reject { reason } = self.admit(&entry, now, &StagedBatch::default()) {
+        if let Admission::Reject { reason } = self.admit(&entry, now, &StagedBatch::new()) {
             self.entries_rejected += 1;
             bail!("entry {} rejected: {reason}", entry.key);
         }
@@ -550,7 +561,7 @@ impl NodeState {
         let now = Utc::now().timestamp_millis();
         let mut rejected = 0usize;
         let mut complete = true;
-        let mut staged = StagedBatch::default();
+        let mut staged = StagedBatch::new();
 
         for entry in entries {
             if let Admission::Reject { reason } = self.admit(&entry, now, &staged) {
@@ -560,14 +571,9 @@ impl NodeState {
                 warn!("refusing entry {}: {reason}", entry.key);
                 continue;
             }
-            let previous = staged
-                .winner(&entry.key)
-                .or_else(|| self.core.data().get(&entry.key));
-            if !beats(previous, &entry) {
-                continue;
+            if let Some(change) = staged.winners.offer(self.core.data(), entry) {
+                staged.count(change);
             }
-            let replaced = previous.map(entry_storage_bytes);
-            staged.stage(entry, replaced);
         }
 
         let merged = staged.decided;

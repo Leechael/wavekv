@@ -5,8 +5,8 @@ import WavekvFormal.Lww
 
 Models:
 * `wavekv/src/node.rs`: `NodeState::merge_batch` (decide every entry against the live
-  map overlaid with `StagedBatch`, then apply the winners as `StateOp::Set`),
-  `StagedBatch::{winner, stage, into_ops}`, `NodeState::admit`.
+  map overlaid with `Winners`, then apply the winners as `StateOp::Set`),
+  `Winners::{winner, offer, place, into_entries}` of `node/winners.rs`, `NodeState::admit`.
 * `wavekv/src/admission.rs`: `Limits::check_clock`.
 * `wavekv/src/node.rs`: `NodeState::alloc_entry_meta(key)`, `NodeState::put` /
   `NodeState::delete` (a `StateOp::Set` of an entry stamped
@@ -42,10 +42,10 @@ namespace Wavekv
 
 /-! ## The staged batch -/
 
-/-- `node.rs: StagedBatch::winner`: the staged entry for a key, if any. -/
+/-- `node/winners.rs: Winners::winner`: the staged entry for a key, if any. -/
 def stagedWinner (w : List Entry) (k : Key) : Option Entry := w.find? (fun x => x.key == k)
 
-/-- `node.rs: StagedBatch::stage`: overwrite the key's slot in place, else append. -/
+/-- `node/winners.rs: Winners::place`: overwrite the key's slot in place, else append. -/
 def stage (w : List Entry) (e : Entry) : List Entry :=
   if w.any (fun x => x.key == e.key) then w.map (fun x => if x.key == e.key then e else x)
   else w ++ [e]
@@ -59,7 +59,7 @@ def decideStep (admit : Entry → Bool) (data : State) (w : List Entry) (e : Ent
   else w
 
 /-- `node.rs: NodeState::merge_batch`: decide, then apply the winners as `Set`
-(`StagedBatch::into_ops` followed by `replay_ops`). -/
+(`Winners::into_entries` followed by `replay_ops`). -/
 def mergeBatch (admit : Entry → Bool) (data : State) (es : List Entry) : State :=
   (es.foldl (decideStep admit data) []).foldl setEntry data
 
@@ -77,7 +77,7 @@ theorem mergeAdmitted_eq_filter (admit : Entry → Bool) (s : State) (es : List 
     · simp only [h, ite_true, List.filter_cons]; exact ih _
     · simp only [h, List.filter_cons]; exact ih _
 
-/-- Keys of the winners list are distinct (`StagedBatch::index` is a map). -/
+/-- Keys of the winners list are distinct (`Winners::index` is a map). -/
 def KeysNodup (w : List Entry) : Prop := (w.map (·.key)).Pairwise (· ≠ ·)
 
 theorem foldl_setEntry (w : List Entry) (d : State) (h : KeysNodup w) (k : Key) :
