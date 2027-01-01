@@ -1,0 +1,91 @@
+-- Lemmas on lists of entries, for node/winners.rs.
+
+from Prim.Native.Nat use ℕ, ◌<◌, suc, zero
+from RattleGenerated.Prelude use ◌≡◌, ◌≢◌, Option, None, Some, List, Bool, true, false, cond, [], ◌∷◌, ⊤, length, ◌++◌
+from Rattle.core.specs.Traits.Cmp use is_eq, list_cmp, nat_cmp
+from Rattle.wavekv.types use types-Entry as Entry
+from Rattle.wavekv.specs use AreApart, State, first, next, or_held, place_of, put, same_key, set_all
+from native.List use get_elem?, set
+from std.Path use refl, sym, ◌∙◌
+
+pub same_itself : (x : List ℕ) → same_key x x ≡ true
+same_itself [] = refl
+same_itself (x ∷ xs) = grind only (same_itself xs)
+
+pub same_text : (x y : List ℕ) → same_key x y ≡ true → x ≡ y
+same_text [] [] _ = refl
+same_text [] (_ ∷ _) same = grind only (same)
+same_text (_ ∷ _) [] same = grind only (same)
+same_text (x ∷ xs) (y ∷ ys) same = grind only (same, same_text xs ys)
+
+pub same_swapped : (x y : List ℕ) → same_key x y ≡ same_key y x
+same_swapped [] [] = refl
+same_swapped [] (_ ∷ _) = refl
+same_swapped (_ ∷ _) [] = refl
+same_swapped (x ∷ xs) (y ∷ ys) = grind only (same_swapped xs ys)
+
+pub place_inside : (key : List ℕ) (es : List Entry) (i : ℕ) → place_of key es ≡ Some i → i < length es
+place_inside key [] i is = grind only (is)
+place_inside key (e ∷ es) zero is = grind
+place_inside key (e ∷ es) (suc i) is = grind only (is, place_inside key es i)
+
+pub at_place : (key : List ℕ) (es : List Entry) (i : ℕ) → place_of key es ≡ Some i → get_elem? es i ≡ first key es
+at_place key [] i is = grind only (is)
+at_place key (e ∷ es) zero is = grind only (is)
+at_place key (e ∷ es) (suc i) is = grind only (is, at_place key es i)
+
+pub no_place : (key : List ℕ) (es : List Entry) → place_of key es ≡ None → first key es ≡ None
+no_place key [] _ = refl
+no_place key (e ∷ es) is = grind only (is, no_place key es)
+
+-- ---- `place` over a winner
+
+pub place_set : (key : List ℕ) (es : List Entry) (i : ℕ) (entry : Entry)
+    → place_of entry.key es ≡ Some i → place_of key (set es i entry) ≡ place_of key es
+place_set key [] i entry is = refl
+place_set key (e ∷ es) zero entry is = grind only (is, same_text entry.key e.key)
+place_set key (e ∷ es) (suc i) entry is = grind only (is, place_set key es i entry)
+
+pub first_set : (key : List ℕ) (es : List Entry) (i : ℕ) (entry : Entry)
+    → place_of entry.key es ≡ Some i → first key (set es i entry) ≡ cond (same_key key entry.key) (Some entry) (first key es)
+first_set key [] i entry is = grind only (is)
+first_set key (e ∷ es) zero entry is = grind only (is, same_text entry.key e.key)
+first_set key (e ∷ es) (suc i) entry is =
+    grind only (is, first_set key es i entry, same_text key entry.key, same_text key e.key, same_itself e.key, same_itself entry.key)
+
+pub apart_set : (es : List Entry) (i : ℕ) (entry : Entry) → place_of entry.key es ≡ Some i → AreApart es → AreApart (set es i entry)
+apart_set [] i entry is apart = tt
+apart_set (e ∷ es) zero entry is apart =
+    (grind only (is, apart.0, same_text entry.key e.key), apart.1)
+apart_set (e ∷ es) (suc i) entry is apart =
+    (grind only (is, apart.0, first_set e.key es i entry, same_swapped e.key entry.key),
+      apart_set es i entry (grind only (is)) apart.1)
+
+-- ---- `place` of a new key
+
+pub place_pushed : (key : List ℕ) (es : List Entry) (entry : Entry)
+    → place_of entry.key es ≡ None
+    → place_of key (es ++ [ entry ]) ≡ cond (same_key key entry.key) (Some (length es)) (place_of key es)
+place_pushed key [] entry is = grind
+place_pushed key (e ∷ es) entry is =
+    grind only (is, place_pushed key es entry, same_text key entry.key, same_text key e.key, same_itself e.key, same_itself entry.key)
+
+pub first_pushed : (key : List ℕ) (es : List Entry) (entry : Entry)
+    → first entry.key es ≡ None
+    → first key (es ++ [ entry ]) ≡ cond (same_key key entry.key) (Some entry) (first key es)
+first_pushed key [] entry is = refl
+first_pushed key (e ∷ es) entry is =
+    grind only (is, first_pushed key es entry, same_text key entry.key, same_text key e.key, same_itself e.key, same_itself entry.key)
+
+pub apart_pushed : (es : List Entry) (entry : Entry) → first entry.key es ≡ None → AreApart es → AreApart (es ++ [ entry ])
+apart_pushed [] entry is apart = (refl, tt)
+apart_pushed (e ∷ es) entry is apart =
+    (grind only (is, apart.0, first_pushed e.key es entry, same_swapped e.key entry.key),
+      apart_pushed es entry (grind only (is)) apart.1)
+
+-- ---- Setting the winners
+
+pub all_set : (before : State) (es : List Entry) (key : List ℕ) → AreApart es → set_all before es key ≡ or_held (first key es) (before key)
+all_set before [] key apart = refl
+all_set before (e ∷ es) key apart =
+    grind only (all_set (put before e) es key apart.1, apart.0, same_text key e.key)

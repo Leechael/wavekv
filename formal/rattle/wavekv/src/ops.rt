@@ -15,3 +15,18 @@ pub struct CoreState {
     next_seq: u64,
     id: NodeId,
 }
+
+impl CoreState {
+    pub fn data(&self) -> &BTreeMap<String, Entry>
+        ensures { result.now ≡ self.now.data }
+    {
+        &self.data
+    }
+
+    /// `execute` of a `StateOp::Set`
+    pub fn execute_set(&mut self, entry: Entry)
+        ensures { (key : List ℕ) → specs.held self.new key ≡ specs.put (specs.held self.old) entry key }
+    {
+        self.set(entry)
+    }
+}

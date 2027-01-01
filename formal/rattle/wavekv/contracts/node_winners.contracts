@@ -1,0 +1,20 @@
+@pub(super) fn entry_storage_bytes(entry: &Entry) -> usize
+    ensures size { result ≡ specs.size_of entry.now }
+@pub(super) fn empty() -> Self
+    ensures sound { specs.IsSound result }
+    ensures none { result.entries ≡ [] }
+@pub(super) fn winner(&self, key: &str) -> Option<&Entry>
+    requires sound { specs.IsSound self.now }
+    ensures found { specs.seen result ≡ specs.staged self.now key.now }
+@pub(super) fn offer(&mut self, data: &BTreeMap<String, Entry>, entry: Entry) -> Option<Change>
+    requires sound { specs.IsSound self.old }
+    ensures sound { specs.IsSound self.new }
+    ensures step { (key : List ℕ) → specs.view data.now self.new key ≡ specs.after (specs.view data.now self.old) entry key }
+    ensures change { result ≡ specs.change_of (specs.view data.now self.old entry.key) entry }
+@fn place(&mut self, entry: Entry)
+    requires sound { specs.IsSound self.old }
+    ensures sound { specs.IsSound self.new }
+    ensures placed { (key : List ℕ) → specs.staged self.new key ≡ cond (specs.same_key key entry.key) (Some entry) (specs.staged self.old key) }
+@pub(super) fn into_entries(self) -> Vec<Entry>
+    requires sound { specs.IsSound self }
+    ensures applied { (store : specs.Data) (key : List ℕ) → specs.set_all (specs.at store) result key ≡ specs.view store self key }
