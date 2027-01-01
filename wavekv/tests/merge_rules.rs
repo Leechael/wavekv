@@ -1,7 +1,9 @@
 //! What the callers of the merge core have to keep. `formal/rattle` proves the decisions
 //! themselves, but not that `node.rs` and `ops.rs` use them with the right arguments.
 
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::collections::HashMap;
+use std::time::Duration;
 use wavekv::admission::{Limits, NodeConfig};
 use wavekv::delta::PageInfo;
 use wavekv::node::Node;
@@ -51,6 +53,85 @@ fn a_batch_keeps_the_newest_version_in_any_order() {
         let again = node.write().apply_envelope(envelope(vec![held])).unwrap();
         assert_eq!(again.merged, 0, "the held entry itself is no change");
     }
+}
+
+/// The batch is decided before any of it is applied, and this must not show: not in the entries,
+/// the counts or the refusals, nor after a restart. The limits are small, so that many are refused.
+#[test]
+fn random_batches_give_what_their_entries_give_one_by_one() {
+    let dir = tempfile::tempdir().unwrap();
+    for seed in 0..200 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let config = NodeConfig {
+            limits: Limits {
+                max_keys: rng.random_range(2..7),
+                max_total_bytes: rng.random_range(15..55),
+                max_value_bytes: 9,
+                ..Default::default()
+            },
+            max_delta_entries: 2,
+            wal_sync_interval: Some(Duration::from_secs(3600)),
+            ..Default::default()
+        };
+        let path = dir.path().join(seed.to_string());
+        let open = || Node::with_persistence_and_config(1, vec![PEER], &path, config.clone());
+        let batch = open().unwrap();
+        let single = Node::with_config(1, vec![PEER], config.clone());
+        for round in 0..3 {
+            let mut random_entry = || {
+                let key = ["a", "b", "c", "dd", "ee", "fff"][rng.random_range(0..6)];
+                let value = rng
+                    .random_bool(0.75)
+                    .then(|| "x".repeat(rng.random_range(0..11)));
+                let (seq, timestamp) = (rng.random_range(1..7), rng.random_range(0..6));
+                let mut entry = entry(key, value.as_deref(), seq, timestamp);
+                entry.meta.node = rng.random_range(1..4);
+                entry
+            };
+            let entries: Vec<Entry> = (0..12).map(|_| random_entry()).collect();
+            let mut expected = (0, 0);
+            for entry in entries.clone() {
+                match single.write().sync(entry) {
+                    Ok(won) => expected.0 += usize::from(won),
+                    Err(_) => expected.1 += 1,
+                }
+            }
+            let got = batch.write().apply_envelope(envelope(entries)).unwrap();
+            let case = format!("seed {seed}, round {round}");
+            assert_eq!((got.merged, got.rejected), expected, "{case}");
+            assert_eq!(got.complete, expected.1 == 0, "{case}");
+            let (b, s) = (batch.read().status(), single.read().status());
+            assert_eq!(b.entries_merged, s.entries_merged, "{case}");
+            assert_eq!(b.entries_rejected, s.entries_rejected, "{case}");
+            assert!(batch.state_digest() == single.state_digest(), "{case}");
+        }
+        drop(batch);
+        let reopened = open().unwrap();
+        assert!(reopened.state_digest() == single.state_digest(), "{seed}");
+    }
+}
+
+#[test]
+fn a_batch_counts_each_new_key_once() {
+    let limits = Limits {
+        max_keys: 2,
+        ..Default::default()
+    };
+    let config = NodeConfig {
+        limits,
+        ..Default::default()
+    };
+    let node = Node::with_config(1, vec![PEER], config);
+    let entries = vec![
+        entry("k", Some("old"), 1, 10),
+        entry("k", Some("new"), 2, 20),
+        entry("second", Some("v"), 3, 10),
+        entry("other", Some("v"), 4, 10),
+    ];
+    let outcome = node.write().apply_envelope(envelope(entries)).unwrap();
+    assert_eq!((outcome.merged, outcome.rejected), (3, 1));
+    assert_eq!(node.read().get("k").unwrap().meta.timestamp, 20);
+    assert!(node.read().get("other").is_none());
 }
 
 #[test]
