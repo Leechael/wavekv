@@ -1,0 +1,55 @@
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleGenerated.Prelude use ◌<ℤ◌, ◌≤ℤ◌, pos, ◌≡◌, ◌⊎◌, Bool, Option, None, Some, List, ℤ, ◌-ℤ◌
+pub from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less
+from Rattle.core.specs.Traits.Cmp use Ordering, and_then, is_eq, list_cmp, nat_cmp
+from Rattle.std.specs.Collections.BTree use has, lookup
+use Rattle.std.specs.Collections.Hashed as Hashed
+from Rattle.wavekv.types use types-Metadata as Metadata, types-Entry as Entry, ops-CoreState as CoreState
+
+-- ---- lww.rs
+
+-- The strict order on (timestamp, node, seq), as `Metadata.Lex` of formal/WavekvFormal/Metadata.lean.
+abbrev pub Lex : Metadata → Metadata → Type 0
+Lex a b = (a.timestamp <ℤ b.timestamp)
+    ⊎ ((a.timestamp ≡ b.timestamp) × ((a.node < b.node) ⊎ ((a.node ≡ b.node) × (a.seq < b.seq))))
+
+abbrev pub AtMostNext : ℤ → ℤ → Type 0
+AtMostNext old new = new -ℤ old ≤ℤ pos 1
+
+-- ---- ops/apply.rs
+
+-- An item of the origin index: (origin, seq, key).
+abbrev pub Slot : Type 0
+Slot = ℕ × ℕ × List ℕ
+
+abbrev pub slot_cmp : Slot → Slot → Ordering
+slot_cmp x y = and_then (nat_cmp x.0 y.0) (and_then (nat_cmp x.1 y.1) (list_cmp nat_cmp x.2 y.2))
+
+-- What the state holds for a key.
+abbrev pub held : CoreState → List ℕ → Option Entry
+held state key = lookup (list_cmp nat_cmp key) state.data
+
+-- Whether the origin index has an item.
+abbrev pub listed : CoreState → Slot → Bool
+listed state slot = has (slot_cmp slot) state.origin_index
+
+-- The item that an entry needs. `compute_delta` walks the index alone, so an entry without it is never sent.
+abbrev pub slot_of : Entry → Slot
+slot_of entry = (entry.meta.node, entry.meta.seq, entry.key)
+
+-- The item of the entry that the state holds for a key.
+abbrev pub slot_held : CoreState → List ℕ → Option Slot
+slot_held state key = elim (held state key) as (λ _. Option Slot) [ None ↦ None | Some entry ↦ Some (entry.meta.node, entry.meta.seq, key) ]
+
+abbrev pub ack : CoreState → ℕ → ℕ
+ack state origin = elim (Hashed.lookup state.acks (λ it. is_eq (nat_cmp origin it))) as (λ _. ℕ) [ None ↦ 0 | Some seq ↦ seq ]
+
+abbrev pub SameAcks : CoreState → CoreState → Type 0
+SameAcks a b = (b.acks ≡ a.acks) × (b.peer_acks ≡ a.peer_acks) × (b.members ≡ a.members) × (b.id ≡ a.id)
+
+abbrev pub SameCounters : CoreState → CoreState → Type 0
+SameCounters a b = SameAcks a b × (b.next_seq ≡ a.next_seq)
+
+abbrev pub SameButAcks : CoreState → CoreState → Type 0
+SameButAcks a b = (b.data ≡ a.data) × (b.origin_index ≡ a.origin_index) × (b.peer_acks ≡ a.peer_acks)
+    × (b.members ≡ a.members) × (b.id ≡ a.id) × (b.next_seq ≡ a.next_seq)

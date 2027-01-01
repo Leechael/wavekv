@@ -1,0 +1,120 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- ---- ops/apply.rs
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use ◌≡◌, ◌≢◌, Option, None, Some, List, true, inl, inr, [], ◌∷◌, ⊤
+from Rattle.core.specs.Lemmas.Traits.Cmp use nat_total, text_total, then_total, total_on
+from Rattle.core.specs.Traits.Cmp use Equal, Ordering, IsTotalOrder, is_eq, list_cmp, nat_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, altered, lookup
+from Rattle.std.specs.Lemmas.Ordered use lookup-inserted, lookup-removed
+from Rattle.wavekv.crate.needs use
+    ops-apply-impl-CoreState-index_remove_for_key-returns-clause-others-goal,
+    ops-apply-impl-CoreState-set-returns-clause-frees-goal,
+    ops-apply-impl-CoreState-set-returns-clause-holds-goal,
+    ops-apply-impl-CoreState-set-returns-clause-indexes-goal,
+    ops-apply-impl-CoreState-set-returns-clause-keeps-goal,
+    ops-apply-impl-CoreState-set-returns-clause-others-goal
+from Rattle.wavekv.specs use Slot, slot_cmp, slot_of
+from std.Bool use cond
+from std.Path use refl, fun_ext, subst, sym
+
+text_itself : (x : List ℕ) → list_cmp nat_cmp x x ≡ Equal
+text_itself [] = refl
+text_itself (x ∷ xs) = grind only (text_itself xs)
+
+text_same : (x y : List ℕ) → is_eq (list_cmp nat_cmp x y) ≡ true → x ≡ y
+text_same [] [] _ = refl
+text_same [] (_ ∷ _) same = grind only (same)
+text_same (_ ∷ _) [] same = grind only (same)
+text_same (x ∷ xs) (y ∷ ys) same = grind only (same, text_same xs ys)
+
+slot_total : IsTotalOrder slot_cmp
+slot_total =
+    then_total (total_on (λ (it : Slot). it.0) nat_total)
+      (then_total (total_on (λ (it : Slot). it.1) nat_total) (total_on (λ (it : Slot). it.2) text_total))
+
+slot_itself : (x : Slot) → slot_cmp x x ≡ Equal
+slot_itself x = grind only (text_itself x.2)
+
+slot_same : (x y : Slot) → is_eq (slot_cmp x y) ≡ true → x ≡ y
+slot_same x y same = grind only (same, text_same x.2 y.2)
+
+-- The order that the index's tuples derive is `slot_cmp`.
+mod _ {cmp : Slot → Slot → Ordering} (key slot : Slot) (index : List (Slot × ⊤)) (ascends : Ascends cmp index)
+    (same : (x y : Slot) → cmp x y ≡ slot_cmp x y) where
+  is_it : slot_cmp ≡ cmp
+  is_it = sym (fun_ext λ x. fun_ext λ y. same x y)
+
+  index_inserted : lookup (slot_cmp slot) (altered (cmp key) (Some (key, tt)) (Some tt) index)
+      ≡ cond (is_eq (slot_cmp slot key)) (Some tt) (lookup (slot_cmp slot) index)
+  index_inserted =
+      subst (λ (order : Slot → Slot → Ordering). Ascends order index
+          → lookup (slot_cmp slot) (altered (order key) (Some (key, tt)) (Some tt) index)
+            ≡ cond (is_eq (slot_cmp slot key)) (Some tt) (lookup (slot_cmp slot) index))
+        is_it (lookup-inserted slot_total key tt slot index) ascends
+
+  index_removed : lookup (slot_cmp slot) (altered (cmp key) None None index)
+      ≡ cond (is_eq (slot_cmp slot key)) None (lookup (slot_cmp slot) index)
+  index_removed =
+      subst (λ (order : Slot → Slot → Ordering). Ascends order index
+          → lookup (slot_cmp slot) (altered (order key) None None index)
+            ≡ cond (is_eq (slot_cmp slot key)) None (lookup (slot_cmp slot) index))
+        is_it (lookup-removed slot_total key slot index) ascends
+
+pub ops-apply-impl-CoreState-index_remove_for_key-returns-clause-others {𝓁} :
+    ops-apply-impl-CoreState-index_remove_for_key-returns-clause-others-goal {𝓁}
+ops-apply-impl-CoreState-index_remove_for_key-returns-clause-others known slot other =
+    elim known.after-match-get.branch [
+      inl way ↦
+        let gone : Slot = (way.in-Some.field-0.now.meta.node, way.in-Some.field-0.now.meta.seq, way.to_string.result) in
+        let alters = way.remove.ensures.removes.1 in
+        let finds = index_removed gone slot known.args.self.old.origin_index (alters.0).0.ascends (λ x y. grind) in
+        grind only (finds, alters.1, other, slot_same slot gone, way.to_string.ensures.value, known.end-self, way.self-origin_index-is,
+          way.in-Some.is, known.get.ensures.value)
+    | inr way ↦ grind only (known.end-self, way.self-origin_index-is) ]
+
+pub ops-apply-impl-CoreState-set-returns-clause-holds {𝓁} : ops-apply-impl-CoreState-set-returns-clause-holds-goal {𝓁}
+ops-apply-impl-CoreState-set-returns-clause-holds known =
+    let alters = known.insert-2.ensures.value.1 in
+    let finds = lookup-inserted text_total known.clone-2.result known.args.entry known.args.entry.key
+        known.borrow-index_remove_for_key.new.data (alters.0).0.ascends in
+    grind only (finds, alters.1, text_itself known.args.entry.key, known.end-self, known.clone-2.ensures.value)
+
+pub ops-apply-impl-CoreState-set-returns-clause-keeps {𝓁} : ops-apply-impl-CoreState-set-returns-clause-keeps-goal {𝓁}
+ops-apply-impl-CoreState-set-returns-clause-keeps known key other =
+    let alters = known.insert-2.ensures.value.1 in
+    let finds = lookup-inserted text_total known.clone-2.result known.args.entry key
+        known.borrow-index_remove_for_key.new.data (alters.0).0.ascends in
+    grind only (finds, alters.1, other, text_same key known.args.entry.key, known.end-self, known.clone-2.ensures.value,
+      known.index_remove_for_key.ensures.«data»)
+
+-- The index after `set`, in terms of the one that `index_remove_for_key` left
+mod _ {𝓁} where
+  pub ops-apply-impl-CoreState-set-returns-clause-indexes : ops-apply-impl-CoreState-set-returns-clause-indexes-goal {𝓁}
+  ops-apply-impl-CoreState-set-returns-clause-indexes known =
+      let entry = known.args.entry in
+      let alters = known.insert.ensures.value.1 in
+      let finds = index_inserted (entry.meta.node, entry.meta.seq, known.clone.result) (slot_of entry)
+          known.borrow-index_remove_for_key.new.origin_index (alters.0).0.ascends (λ x y. grind) in
+      grind only (finds, alters.1, slot_itself (slot_of entry), known.end-self, known.clone.ensures.value)
+
+  pub ops-apply-impl-CoreState-set-returns-clause-frees : ops-apply-impl-CoreState-set-returns-clause-frees-goal {𝓁}
+  ops-apply-impl-CoreState-set-returns-clause-frees known slot is_old not_new =
+      let entry = known.args.entry in
+      let alters = known.insert.ensures.value.1 in
+      let finds = index_inserted (entry.meta.node, entry.meta.seq, known.clone.result) slot
+          known.borrow-index_remove_for_key.new.origin_index (alters.0).0.ascends (λ x y. grind) in
+      let freed = known.index_remove_for_key.ensures.frees slot (grind only (is_old, known.deref.ensures.value)) in
+      grind only (finds, alters.1, freed, slot_same slot (slot_of entry), not_new, known.end-self, known.clone.ensures.value)
+
+  pub ops-apply-impl-CoreState-set-returns-clause-others : ops-apply-impl-CoreState-set-returns-clause-others-goal {𝓁}
+  ops-apply-impl-CoreState-set-returns-clause-others known slot not_old not_new =
+      let entry = known.args.entry in
+      let alters = known.insert.ensures.value.1 in
+      let finds = index_inserted (entry.meta.node, entry.meta.seq, known.clone.result) slot
+          known.borrow-index_remove_for_key.new.origin_index (alters.0).0.ascends (λ x y. grind) in
+      let kept = known.index_remove_for_key.ensures.others slot (grind only (not_old, known.deref.ensures.value)) in
+      grind only (finds, alters.1, kept, slot_same slot (slot_of entry), not_new, known.end-self, known.clone.ensures.value)

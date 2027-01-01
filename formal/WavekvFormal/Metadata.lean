@@ -1,7 +1,7 @@
 /-!
 # LWW order on `Metadata`
 
-Models `wavekv/src/types.rs`: `struct Metadata`, `impl Ord for Metadata` (`cmp`)
+Models `wavekv/src/types.rs`: `struct Metadata`, and `lww.rs`: `impl Ord for Metadata` (`cmp`)
 and `compare_entries`.
 
 Proven:
@@ -34,7 +34,7 @@ structure Metadata where
 
 namespace Metadata
 
-/-- `types.rs: impl Ord for Metadata { fn cmp }`: timestamp, then node, then seq. -/
+/-- `lww.rs: impl Ord for Metadata { fn cmp }`: timestamp, then node, then seq. -/
 def cmp (a b : Metadata) : Ordering :=
   match cmpInt a.timestamp b.timestamp with
   | .eq =>

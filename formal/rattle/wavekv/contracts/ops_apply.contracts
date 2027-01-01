@@ -1,0 +1,21 @@
+@pub(super) fn index_remove_for_key(&mut self, key: &str)
+    ensures frees { (slot : specs.Slot) → specs.slot_held self.old key.now ≡ Some slot → specs.listed self.new slot ≡ false }
+    ensures others { (slot : specs.Slot) → specs.slot_held self.old key.now ≢ Some slot → specs.listed self.new slot ≡ specs.listed self.old slot }
+    ensures data { self.new.data ≡ self.old.data }
+    ensures rest { specs.SameCounters self.old self.new }
+@pub(super) fn set(&mut self, entry: Entry)
+    ensures holds { specs.held self.new entry.key ≡ Some entry }
+    ensures keeps { (key : List ℕ) → key ≢ entry.key → specs.held self.new key ≡ specs.held self.old key }
+    ensures indexes { specs.listed self.new (specs.slot_of entry) ≡ true }
+    ensures frees { (slot : specs.Slot) → specs.slot_held self.old entry.key ≡ Some slot → slot ≢ specs.slot_of entry → specs.listed self.new slot ≡ false }
+    ensures others { (slot : specs.Slot) → specs.slot_held self.old entry.key ≢ Some slot → slot ≢ specs.slot_of entry → specs.listed self.new slot ≡ specs.listed self.old slot }
+    ensures spent { entry.meta.node ≡ self.old.id → entry.meta.seq < 2 ^ 64 - 1 → entry.meta.seq < self.new.next_seq }
+    ensures grows { self.old.next_seq ≤ self.new.next_seq }
+    ensures least { self.new.next_seq ≤ max self.old.next_seq (entry.meta.seq + 1) }
+    ensures foreign { entry.meta.node ≢ self.old.id → self.new.next_seq ≡ self.old.next_seq }
+    ensures rest { specs.SameAcks self.old self.new }
+@pub fn bump_ack(&mut self, origin: NodeId, seq: u64)
+    ensures grows { specs.ack self.old origin ≤ specs.ack self.new origin }
+    ensures raises { seq < 2 ^ 64 - 1 → specs.ack self.new origin ≡ max (specs.ack self.old origin) seq }
+    ensures others { (other : ℕ) → other ≢ origin → specs.ack self.new other ≡ specs.ack self.old other }
+    ensures rest { specs.SameButAcks self.old self.new }

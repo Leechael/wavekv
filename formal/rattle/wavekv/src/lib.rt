@@ -1,0 +1,8 @@
+#![total]
+#![targets("x86_64-linux")]
+
+//! The merge core of wavekv. link.py writes `lww` and `ops::apply` from the files of the same name in wavekv/src.
+
+pub mod lww;
+pub mod ops;
+pub mod types;

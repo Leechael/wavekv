@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Write the linked Rust files with their contracts into wavekv/src, for Rattle to prove.
+
+Also checks what the proof itself can't see: that the types written out here are those of production, that
+production compiles the linked files and no second copy, and that its code still calls them.
+"""
+
+import pathlib
+import re
+import sys
+import tomllib
+
+HERE = pathlib.Path(__file__).resolve().parent
+SOURCE = HERE.parents[1] / "wavekv/src"
+PROOF = HERE / "wavekv"
+# Each linked file, the line that includes it, and its contracts
+LINKED = {
+    "lww": ("lib.rs", "mod lww;", "lww.contracts"),
+    "ops/apply": ("ops.rs", "mod apply;", "ops_apply.contracts"),
+}
+TYPES = {"types": ["type NodeId", "struct Metadata", "struct Entry"], "ops": ["struct CoreState"]}
+# How often the other files call a linked function. Code that stops calling one is no longer covered by its proof.
+# After a wanted change, correct the number.
+CALLS = {"beats(": 2, "stamp(": 1, "self.set(": 1, "index_remove_for_key(": 1}
+# A second function of these names could be called instead. Of the methods, rustc refuses a second one.
+FREE = ["beats", "stamp", "compare_entries"]
+HEADER = re.compile(r"\s*((?:pub(?:\([a-z]+\))? )?fn .*) \{")
+CLAUSE = re.compile(r"    ensures [a-z]+ \{ [^{}]* \}")
+
+
+def production(path):
+    """The text of a Rust file without comments and without its unit tests."""
+    text = path.read_text(encoding="utf-8").split("#[cfg(test)]\nmod ")[0]
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def definition(text, name):
+    """The fields of `name`, and the traits that it derives."""
+    found = re.findall(rf"((?:^#\[[^\n]*\]\n)*)^(?:pub )?({name}\b.*?(?:;$|^\}}))", text, re.M | re.S)
+    if len(found) != 1:
+        sys.exit(f"{len(found)} definitions of {name}")
+    attributes, body = found[0]
+    derives = re.findall(r"\w+", " ".join(re.findall(r"derive\((.*?)\)", attributes)))
+    return re.sub(r"#\[[^\n]*\]|\s", "", body), set(derives)
+
+
+def check_types():
+    """Compare fields, and ask that production derives each trait that the proof uses."""
+    for file, names in TYPES.items():
+        real, ours = production(SOURCE / f"{file}.rs"), production(PROOF / f"src/{file}.rt")
+        for name in names:
+            (fields, derives), (our_fields, our_derives) = definition(real, name), definition(ours, name)
+            if fields != our_fields:
+                sys.exit(
+                    f"{name} is not as in {file}.rs:\n{fields}\n{our_fields}\n"
+                    f"Change it in {PROOF.name}/src/{file}.rt. A new field of CoreState has to go into SameAcks and"
+                    " SameButAcks of specs/Lib.antt too, or nothing is proved about it."
+                )
+            written = set(re.findall(rf"^impl (\w+) for {name.split()[1]}\b", ours, re.M))
+            if missing := (our_derives | written) - {"Drop"} - derives:
+                sys.exit(f"{name} in {file}.rs does not derive {', '.join(sorted(missing))}")
+
+
+def check_uses():
+    """Look for another copy of a linked function, and for calls that are gone."""
+    files = {path.relative_to(SOURCE).as_posix(): production(path) for path in SOURCE.rglob("*.rs")}
+    files = {file: text for file, text in files.items() if not re.match(r"tests\b", file)}
+    everything = "\n".join(files.values())
+    if re.search(r'\bpath\s*=\s*"', everything):
+        sys.exit("a `#[path]` attribute can include another file than the one that is proved")
+    for path, (parent, line, _) in LINKED.items():
+        if files[parent].splitlines().count(line) != 1:
+            sys.exit(f"{parent} does not include {path}.rs")
+    manifest = tomllib.loads((SOURCE.parent / "Cargo.toml").read_text(encoding="utf-8"))
+    if manifest.get("lib", {}).get("path", "src/lib.rs") != "src/lib.rs":
+        sys.exit("`[lib] path` in Cargo.toml is another file than the one that is proved")
+    for name in FREE:
+        if (count := len(re.findall(rf"\bfn {name}\b", everything))) != 1:
+            sys.exit(f"{count} functions have the name `{name}`, and only the linked one is proved")
+    if found := re.search(r"^impl Metadata \{(?:(?!^\}).)*?\bfn ((?:partial_)?cmp)\b", everything, re.M | re.S):
+        sys.exit(f"`impl Metadata` has a method `{found[1]}`, which is called instead of the proved one")
+    callers = "\n".join(text for file, text in files.items() if file.removesuffix(".rs") not in LINKED)
+    for call, count in CALLS.items():
+        if (found := len(re.findall(rf"\b{re.escape(call)}", callers))) != count:
+            sys.exit(f"`{call}` is called {found} times outside of the linked files, not {count} (see CALLS in link.py)")
+
+
+def contracts(path):
+    """Each function header with its clauses. `@trait` marks one whose contract is in specs/Impls.antt."""
+    found, in_trait = {}, set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("@"):
+            header = line[1:].removeprefix("trait ")
+            found[header] = clauses = []
+            if line.startswith("@trait "):
+                in_trait.add(header)
+        elif CLAUSE.fullmatch(line):
+            clauses.append(line)
+        elif line and not line.startswith("#"):
+            sys.exit(f"{path.name}: not a clause on one line: {line}")
+    for header, clauses in found.items():
+        if bool(clauses) == (header in in_trait):
+            sys.exit(f"{path.name}: this needs a clause or `@trait`, and not both: {header}")
+    return found
+
+
+def link(path, contract_file):
+    """Write one file with its contracts."""
+    source = (SOURCE / f"{path}.rs").read_text(encoding="utf-8")
+    if re.search(r"/\*|#!?\[|\b(macro_rules|include|unsafe|mod)\b", re.sub(r"//[^\n]*", "", source)):
+        sys.exit(f"{path}.rs has a block comment, an attribute, a macro, a module or unsafe code")
+    todo, output = contracts(PROOF / "contracts" / contract_file), []
+    for line in source.splitlines():
+        if re.search(r"\bfn\b", line.split("//")[0]):
+            header = HEADER.fullmatch(line)
+            if not header or header[1] not in todo:
+                sys.exit(f"{path}.rs: no contract for this function: {line.strip()}")
+            clauses = todo.pop(header[1])
+            output += [line.removesuffix(" {"), *clauses, "{"] if clauses else [line]
+        else:
+            output.append(line)
+    if todo:
+        sys.exit(f"{path}.rs has no function for: {', '.join(todo)}")
+    target = PROOF / f"src/{path}.rt"
+    target.parent.mkdir(exist_ok=True)
+    target.write_text("\n".join(output) + "\n", encoding="utf-8")
+
+
+def main():
+    """Exit with a message at the first difference."""
+    check_types()
+    check_uses()
+    for path, (_, _, file) in LINKED.items():
+        link(path, file)
+
+
+main()

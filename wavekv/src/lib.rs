@@ -59,6 +59,7 @@
 pub mod admission;
 pub mod delta;
 pub mod digest;
+mod lww;
 pub mod node;
 pub mod ops;
 pub mod sync;

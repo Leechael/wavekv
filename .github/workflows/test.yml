@@ -1,0 +1,52 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+  rattle:
+    runs-on: ubuntu-latest
+    env:
+      URL: https://github.com/rattle-foundation/rattle/releases/download/v0.1.0-preview.4/rattle-x86_64-linux.tar.xz
+      SHA256: 28c8ecdd1abdf68c17d87b962b176458b3c00cf6e19b6eb7bab692b1baa77ef8
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Rattle
+        uses: actions/cache@v4
+        with:
+          path: ~/rattle
+          key: rattle-${{ env.SHA256 }}
+
+      - name: Install Rattle
+        run: |
+          mkdir -p ~/rattle && cd ~/rattle
+          [ -f rattle.tar.xz ] || curl -fsSL --retry 3 -o rattle.tar.xz "$URL"
+          echo "$SHA256  rattle.tar.xz" | sha256sum -c -
+          tar -xf rattle.tar.xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/rattle-x86_64-linux" >> "$GITHUB_PATH"
+
+      - name: Prove the merge core
+        run: formal/rattle/verify.sh
