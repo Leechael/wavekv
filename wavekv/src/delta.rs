@@ -9,7 +9,7 @@
 
 use crate::types::{Entry, NodeId};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Resume information for a delta that did not fit in one message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,10 +53,12 @@ impl Delta {
 /// has already covered instead of filtering them one entry at a time — so the cost is
 /// `O(origins * log n + |delta|)`, not `O(n)`.
 ///
-/// `start_after` resumes a paginated scan; pass `None` for a fresh query.
+/// `start_after` resumes a paginated scan; pass `None` for a fresh query. The cursor names
+/// an `(origin, seq)` and several keys may share one, so a page never ends between them: it
+/// exceeds its budget instead, as the resumed scan would skip the rest.
 pub fn compute_delta(
     data: &BTreeMap<String, Entry>,
-    origin_index: &BTreeMap<(NodeId, u64), String>,
+    origin_index: &BTreeSet<(NodeId, u64, String)>,
     acks: &HashMap<NodeId, u64>,
     start_after: Option<(NodeId, u64)>,
     max_entries: usize,
@@ -67,12 +69,12 @@ pub fn compute_delta(
     let mut last_included: Option<(NodeId, u64)> = None;
 
     // Exclusive resume: begin just past the cursor.
-    let mut cursor = match start_after {
-        None => (NodeId::MIN, 0u64),
+    let start = match start_after {
+        None => (NodeId::MIN, 0u64, String::new()),
         Some((origin, seq)) => match seq.checked_add(1) {
-            Some(next) => (origin, next),
+            Some(next) => (origin, next, String::new()),
             None => match origin.checked_add(1) {
-                Some(next_origin) => (next_origin, 0),
+                Some(next_origin) => (next_origin, 0, String::new()),
                 None => {
                     return Delta {
                         entries,
@@ -82,9 +84,10 @@ pub fn compute_delta(
             },
         },
     };
+    let mut scan = origin_index.range(start..);
 
     loop {
-        let Some((&(origin, seq), key)) = origin_index.range(cursor..).next() else {
+        let Some(&(origin, seq, ref key)) = scan.next() else {
             // Scanned to the end: the delta is complete.
             return Delta {
                 entries,
@@ -95,10 +98,10 @@ pub fn compute_delta(
         let ack = acks.get(&origin).copied().unwrap_or(0);
         if seq <= ack {
             // This whole origin is covered up to `ack`; jump rather than scan.
-            cursor = match ack.checked_add(1) {
-                Some(next) => (origin, next),
+            let next = match ack.checked_add(1) {
+                Some(next) => (origin, next, String::new()),
                 None => match origin.checked_add(1) {
-                    Some(next_origin) => (next_origin, 0),
+                    Some(next_origin) => (next_origin, 0, String::new()),
                     None => {
                         return Delta {
                             entries,
@@ -107,6 +110,7 @@ pub fn compute_delta(
                     }
                 },
             };
+            scan = origin_index.range(next..);
             continue;
         }
 
@@ -116,14 +120,15 @@ pub fn compute_delta(
                 false,
                 "origin_index references a key absent from data: {key}"
             );
-            cursor = advance(origin, seq);
             continue;
         };
 
         let weight = entry_weight(entry);
         // Always emit at least one entry, otherwise an oversized entry stalls the scan
         // forever at the same cursor.
-        if !entries.is_empty() && (entries.len() >= max_entries || bytes + weight > max_bytes) {
+        if last_included.is_some_and(|last| last != (origin, seq))
+            && (entries.len() >= max_entries || bytes + weight > max_bytes)
+        {
             return Delta {
                 entries,
                 page: Some(PageInfo {
@@ -136,14 +141,6 @@ pub fn compute_delta(
         entries.push(entry.clone());
         bytes += weight;
         last_included = Some((origin, seq));
-        cursor = advance(origin, seq);
-    }
-}
-
-fn advance(origin: NodeId, seq: u64) -> (NodeId, u64) {
-    match seq.checked_add(1) {
-        Some(next) => (origin, next),
-        None => (origin.saturating_add(1), 0),
     }
 }
 
@@ -160,11 +157,13 @@ mod tests {
         )
     }
 
-    fn build(entries: Vec<Entry>) -> (BTreeMap<String, Entry>, BTreeMap<(NodeId, u64), String>) {
+    type Index = BTreeSet<(NodeId, u64, String)>;
+
+    fn build(entries: Vec<Entry>) -> (BTreeMap<String, Entry>, Index) {
         let mut data = BTreeMap::new();
-        let mut index = BTreeMap::new();
+        let mut index = BTreeSet::new();
         for e in entries {
-            index.insert((e.meta.node, e.meta.seq), e.key.clone());
+            index.insert((e.meta.node, e.meta.seq, e.key.clone()));
             data.insert(e.key.clone(), e);
         }
         (data, index)
@@ -290,6 +289,41 @@ mod tests {
             }
         }
         assert_eq!(seen, (1..=10).collect::<Vec<_>>());
+    }
+
+    /// The cursor names an `(origin, seq)`, so a page that ended between two keys sharing
+    /// one would make the resumed scan skip the second.
+    #[test]
+    fn a_page_does_not_end_between_keys_that_share_a_seq() {
+        let (data, index) = build(vec![
+            entry("a", 1, 1),
+            entry("b", 1, 2),
+            entry("c", 1, 2),
+            entry("d", 1, 2),
+            entry("e", 1, 3),
+        ]);
+        let keys = |delta: &Delta| -> Vec<String> {
+            delta.entries.iter().map(|e| e.key.clone()).collect()
+        };
+        for (max_entries, max_bytes) in [(2, usize::MAX), (usize::MAX, 80)] {
+            let page = |cursor| {
+                compute_delta(
+                    &data,
+                    &index,
+                    &HashMap::new(),
+                    cursor,
+                    max_entries,
+                    max_bytes,
+                )
+            };
+            let first = page(None);
+            assert_eq!(keys(&first), ["a", "b", "c", "d"]);
+            let cursor = first.page.expect("one entry is left").cursor;
+            assert_eq!(cursor, (1, 2));
+            let rest = page(Some(cursor));
+            assert_eq!(keys(&rest), ["e"]);
+            assert!(rest.page.is_none());
+        }
     }
 
     #[test]

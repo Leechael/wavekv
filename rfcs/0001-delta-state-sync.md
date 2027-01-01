@@ -132,9 +132,9 @@ struct CoreState {
     data: BTreeMap<String, Entry>,
 
     /// NEW: secondary index for delta queries.
-    /// Assumes (meta.node, meta.seq) is unique per origin across all writes; if conflicting pairs are observed on ingest, treat it as a protocol violation and reject.
+    /// (meta.node, meta.seq) is meant to be unique, but an origin that lost its store can reuse a seq. The key is part of the item so that both entries stay reachable and digest repair can converge.
     /// Maintained on every Set/Clear; rebuilt from `data` on startup (not persisted).
-    origin_index: BTreeMap<(NodeId, u64 /* seq */), String /* key */>,
+    origin_index: BTreeSet<(NodeId, u64 /* seq */, String /* key */)>,
 
     /// Per-peer ack bookkeeping. Replaces PeerState { local_ack, peer_ack, log }.
     /// acks[n]      : max seq of node n's writes this node has fully covered (see INV).
@@ -153,13 +153,15 @@ Removed entirely: `PeerState.log`, `max_log_entries`, log truncation,
 Index maintenance:
 
 - `Set(entry)`: remove the old index item for the key (if any), insert
-  `(entry.meta.node, entry.meta.seq) -> key`.
+  `(entry.meta.node, entry.meta.seq, key)`.
 - `Clear(key)` (tombstone GC): remove the index item.
 - Startup: one pass over `data` rebuilds the index; it is derived state and is
   never persisted.
 
-The delta query for origin `n` above ack `s` is a range scan
-`origin_index.range((n, s+1)..=(n, u64::MAX))`.
+The delta query for origin `n` above ack `s` is a range scan of `origin_index`
+over the items of origin `n` from seq `s + 1` on. A page (Section 3.7) never ends
+between two items with the same `(origin, seq)`, because the cursor can't name one
+of them.
 
 ### 3.3 Wire protocol v2
 

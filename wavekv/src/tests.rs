@@ -1421,6 +1421,104 @@ async fn repair_recovers_an_entry_authored_by_a_third_node() {
     assert_eq!(a.state_digest(), b.node().state_digest());
 }
 
+/// A node that lost its store can number writes afresh, so two keys may carry the same
+/// `(node, seq)`. Both must stay reachable through the index: an entry missing from it is
+/// in no delta, not even in the full re-exchange that a digest mismatch triggers.
+#[tokio::test]
+async fn repair_recovers_a_key_that_shares_its_seq_with_another() {
+    use crate::sync::{SyncConfig, SyncEnvelope};
+
+    let first = || Entry::new_put(Metadata::new(3, 5, 1000), "first".into(), b"1".to_vec());
+    let second = || Entry::new_put(Metadata::new(3, 5, 2000), "second".into(), b"2".to_vec());
+    let holds_both =
+        |node: &Node| node.read().get("first").is_some() && node.read().get("second").is_some();
+
+    // B holds both keys; A holds the second one and claims to cover (3, 5).
+    let dir = tempfile::tempdir().unwrap();
+    let open_b = || Node::new_with_persistence(2, vec![1], dir.path()).unwrap();
+    let store_b = open_b();
+    store_b.write().sync(first()).unwrap();
+    store_b.write().sync(second()).unwrap();
+    let a = Node::new(1, vec![2]);
+    let mut from_3 = SyncEnvelope::new(3, uuid_for(3));
+    from_3.acks.insert(3, 5);
+    from_3.entries = vec![second()];
+    a.write().handle_envelope(from_3, uuid_for(1)).unwrap();
+
+    let link_to = |store: &Node, me: NodeId, answering: NodeId| DirectLink {
+        me,
+        target: PeerEndpoint {
+            manager: Arc::new(SyncManager::new(store.clone(), Answering(answering))),
+            node: store.clone(),
+        },
+    };
+    let sync = SyncManager::with_config(
+        a.clone(),
+        link_to(&store_b, 1, 2),
+        SyncConfig {
+            digest_check_rounds: 2,
+            ..Default::default()
+        },
+    );
+    for _ in 0..6 {
+        sync.bootstrap().await.unwrap();
+    }
+    assert!(
+        holds_both(&a),
+        "the repair must deliver the key that shares its seq"
+    );
+    assert_eq!(a.state_digest(), store_b.state_digest());
+
+    // The index is derived state: a restart rebuilds it, from the WAL and then from a
+    // snapshot, and must not lose either key.
+    drop((sync, store_b));
+    for from in ["wal", "snapshot"] {
+        let store_b = open_b();
+        assert!(holds_both(&store_b));
+        let fresh = Node::new(4, vec![2]);
+        SyncManager::new(fresh.clone(), link_to(&store_b, 4, 2))
+            .bootstrap()
+            .await
+            .unwrap();
+        assert!(holds_both(&fresh), "restarted from the {from}");
+        assert_eq!(fresh.state_digest(), store_b.state_digest());
+        store_b.persist().unwrap();
+    }
+}
+
+/// Replacing or clearing one key must leave the index item of another key with the same
+/// `(node, seq)` alone.
+#[test]
+fn rewriting_a_key_keeps_another_with_the_same_seq_reachable() {
+    use crate::ops::{CoreState, StateOp};
+
+    let entry = |key: &str, seq| Entry::new_put(Metadata::new(3, seq, 1000), key.into(), vec![]);
+    let owed = |core: &CoreState| -> Vec<String> {
+        crate::delta::compute_delta(
+            core.data(),
+            core.origin_index(),
+            &Default::default(),
+            None,
+            usize::MAX,
+            usize::MAX,
+        )
+        .entries
+        .into_iter()
+        .map(|e| e.key)
+        .collect()
+    };
+
+    let mut core = CoreState::new(1, vec![]);
+    core.execute(StateOp::Set(entry("a", 5)));
+    core.execute(StateOp::Set(entry("b", 5)));
+    core.execute(StateOp::Set(entry("b", 6)));
+    assert_eq!(owed(&core), ["a", "b"]);
+
+    core.execute(StateOp::Set(entry("c", 5)));
+    core.execute(StateOp::Clear("c".into()));
+    assert_eq!(owed(&core), ["a", "b"]);
+}
+
 /// R1 says acks may be adopted only after a *complete* merge. Across a paginated round
 /// that has to mean every page, but completeness was evaluated per envelope and the
 /// page loop carried no state between iterations.
