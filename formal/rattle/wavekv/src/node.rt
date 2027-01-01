@@ -1,0 +1,19 @@
+//! `Winners` and `Change` of wavekv/src/node.rs. link.py compares them.
+
+mod batch;
+pub mod winners;
+
+use crate::types::Entry;
+use std::collections::HashMap;
+
+#[derive(Drop)]
+struct Winners {
+    entries: Vec<Entry>,
+    index: HashMap<String, usize>,
+}
+
+#[derive(Drop)]
+struct Change {
+    bytes: usize,
+    replaced: Option<usize>,
+}

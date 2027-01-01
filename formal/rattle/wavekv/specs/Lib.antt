@@ -1,10 +1,13 @@
-from Prim.Native.Nat use ℕ, ◌<◌
-from RattleGenerated.Prelude use ◌<ℤ◌, ◌≤ℤ◌, pos, ◌≡◌, ◌⊎◌, Bool, Option, None, Some, List, ℤ, ◌-ℤ◌
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, suc
+from RattleGenerated.Prelude use ◌<ℤ◌, ◌≤ℤ◌, pos, ◌≡◌, ◌⊎◌, Bool, true, false, cond, not, ◌||◌, ◌&&◌, ltb, Option, None, Some, List, [], ◌∷◌, ◌++◌, length, ⊤, ℤ, ◌-ℤ◌
 pub from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less
 from Rattle.core.specs.Traits.Cmp use Ordering, and_then, is_eq, list_cmp, nat_cmp
 from Rattle.std.specs.Collections.BTree use has, lookup
+pub from Rattle.std.specs.Collections.BTree use seen
+from RattleIntegers.Integer use ltb_ℤ
 use Rattle.std.specs.Collections.Hashed as Hashed
-from Rattle.wavekv.types use types-Metadata as Metadata, types-Entry as Entry, ops-CoreState as CoreState
+from Rattle.wavekv.types use types-Metadata as Metadata, types-Entry as Entry, ops-CoreState as CoreState,
+    node-Winners as Winners, node-Change as Change
 
 -- ---- lww.rs
 
@@ -53,3 +56,109 @@ SameCounters a b = SameAcks a b × (b.next_seq ≡ a.next_seq)
 abbrev pub SameButAcks : CoreState → CoreState → Type 0
 SameButAcks a b = (b.data ≡ a.data) × (b.origin_index ≡ a.origin_index) × (b.peer_acks ≡ a.peer_acks)
     × (b.members ≡ a.members) × (b.id ≡ a.id) × (b.next_seq ≡ a.next_seq)
+
+-- ---- node/winners.rs
+
+abbrev pub Data : Type 0
+Data = List (List ℕ × Entry)
+
+-- What each key holds.
+abbrev pub State : Type 0
+State = List ℕ → Option Entry
+
+abbrev pub at : Data → State
+at store key = lookup (list_cmp nat_cmp key) store
+
+abbrev pub same_key : List ℕ → List ℕ → Bool
+same_key a b = is_eq (list_cmp nat_cmp a b)
+
+-- `Lex`, as a test.
+abbrev pub is_older : Metadata → Metadata → Bool
+is_older a b = ltb_ℤ a.timestamp b.timestamp
+    || (not (ltb_ℤ b.timestamp a.timestamp) && (ltb a.node b.node || (not (ltb b.node a.node) && ltb a.seq b.seq)))
+
+-- One merge: `entry` replaces what its key holds if that is older.
+abbrev pub wins : Option Entry → Entry → Bool
+wins None _ = true
+wins (Some old) entry = is_older old.meta entry.meta
+
+abbrev pub after : State → Entry → State
+after before entry key = cond (same_key key entry.key && wins (before entry.key) entry) (Some entry) (before key)
+
+-- The entries merged one by one.
+abbrev pub merged : State → List Entry → State
+merged before [] = before
+merged before (entry ∷ rest) = merged (after before entry) rest
+
+-- The entries set one by one, each over what its key holds. `set` of ops/apply.rs is one such step.
+abbrev pub put : State → Entry → State
+put before entry key = cond (same_key key entry.key) (Some entry) (before key)
+
+abbrev pub set_all : State → List Entry → State
+set_all before [] = before
+set_all before (entry ∷ rest) = set_all (put before entry) rest
+
+abbrev pub first : List ℕ → List Entry → Option Entry
+first _ [] = None
+first key (entry ∷ rest) = cond (same_key key entry.key) (Some entry) (first key rest)
+
+abbrev pub next : Option ℕ → Option ℕ
+next None = None
+next (Some at) = Some (suc at)
+
+-- Where `first` finds it.
+abbrev pub place_of : List ℕ → List Entry → Option ℕ
+place_of _ [] = None
+place_of key (entry ∷ rest) = cond (same_key key entry.key) (Some 0) (next (place_of key rest))
+
+abbrev pub staged : Winners → List ℕ → Option Entry
+staged it key = first key it.entries
+
+-- What a key would hold if the winners were set now.
+abbrev pub or_held : Option Entry → Option Entry → Option Entry
+or_held None held = held
+or_held (Some entry) _ = Some entry
+
+abbrev pub view : Data → Winners → State
+view store it key = or_held (staged it key) (at store key)
+
+-- No two entries have the same key.
+abbrev pub AreApart : List Entry → Type 0
+AreApart [] = ⊤
+AreApart (entry ∷ rest) = (first entry.key rest ≡ None) × AreApart rest
+
+abbrev pub IsSound : Winners → Type 0
+IsSound it = ((key : List ℕ) → Hashed.lookup it.index (λ other. same_key key other) ≡ place_of key it.entries) × AreApart it.entries
+
+abbrev pub size_of : Entry → ℕ
+size_of entry = length entry.key + elim entry.value as (λ _. ℕ) [ None ↦ 0 | Some value ↦ length value ]
+
+abbrev pub change_of : Option Entry → Entry → Option Change
+change_of before entry = cond (wins before entry) (Some (record { bytes = size_of entry; replaced = elim before as (λ _. Option ℕ) [ None ↦ None | Some old ↦ Some (size_of old) ] })) None
+
+-- ---- node/batch.rt
+
+-- Batches merged one after the other, and their entries as one list.
+abbrev pub merged_all : State → List (List Entry) → State
+merged_all before [] = before
+merged_all before (batch ∷ rest) = merged_all (merged before batch) rest
+
+abbrev pub joined : List (List Entry) → List Entry
+joined [] = []
+joined (batch ∷ rest) = batch ++ joined rest
+
+abbrev pub Has : Entry → List Entry → Type 0
+Has _ [] = ⊥
+Has entry (first ∷ rest) = (first ≡ entry) ⊎ Has entry rest
+
+-- An entry that the key's last value is chosen from: what it held, or one of the batch.
+abbrev pub InPlay : State → List Entry → List ℕ → Entry → Type 0
+InPlay before entries key entry = (before key ≡ Some entry) ⊎ (Has entry entries × (key ≡ entry.key))
+
+abbrev pub SameEntries : List Entry → List Entry → Type 0
+SameEntries xs ys = (entry : Entry) → (Has entry xs → Has entry ys) × (Has entry ys → Has entry xs)
+
+-- `BatchCoherent` of Lww.lean: a (timestamp, node, seq) is never used for two entries of a key.
+abbrev pub IsCoherent : State → List Entry → Type 0
+IsCoherent before entries =
+    (key : List ℕ) (x y : Entry) → InPlay before entries key x → InPlay before entries key y → x.meta ≡ y.meta → x ≡ y

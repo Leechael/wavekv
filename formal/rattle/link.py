@@ -16,16 +16,28 @@ PROOF = HERE / "wavekv"
 # Each linked file, the line that includes it, and its contracts
 LINKED = {
     "lww": ("lib.rs", "mod lww;", "lww.contracts"),
+    "node/winners": ("node.rs", "mod winners;", "node_winners.contracts"),
     "ops/apply": ("ops.rs", "mod apply;", "ops_apply.contracts"),
 }
-TYPES = {"types": ["type NodeId", "struct Metadata", "struct Entry"], "ops": ["struct CoreState"]}
+TYPES = {
+    "types": ["type NodeId", "struct Metadata", "struct Entry"],
+    "node": ["struct Winners", "struct Change"],
+    "ops": ["struct CoreState"],
+}
 # How often the other files call a linked function. Code that stops calling one is no longer covered by its proof.
 # After a wanted change, correct the number.
-CALLS = {"beats(": 2, "stamp(": 1, "self.set(": 1, "index_remove_for_key(": 1}
+CALLS = {
+    "beats(": 1,
+    "stamp(": 1,
+    "offer(": 1,
+    "into_entries(": 1,
+    "self.set(": 1,
+    "index_remove_for_key(": 1,
+}
 # A second function of these names could be called instead. Of the methods, rustc refuses a second one.
 FREE = ["beats", "stamp", "compare_entries"]
 HEADER = re.compile(r"\s*((?:pub(?:\([a-z]+\))? )?fn .*) \{")
-CLAUSE = re.compile(r"    ensures [a-z]+ \{ [^{}]* \}")
+CLAUSE = re.compile(r"    (?:requires|ensures) [a-z]+ \{ [^{}]* \}")
 
 
 def production(path):

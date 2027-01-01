@@ -1,0 +1,40 @@
+//! What the contracts of the linked functions say together. Nothing here is a copy of a decision: these
+//! functions only call the linked ones, in the order in which `merge_batch` of wavekv/src/node.rs does.
+
+use super::Winners;
+use crate::ops::CoreState;
+use crate::types::Entry;
+
+/// A batch that `merge_batch` admits whole: stage the winners, then set them. The result is that of
+/// merging the entries one by one.
+pub fn merge(state: &mut CoreState, entries: Vec<Entry>)
+    ensures one_by_one { (key : List ℕ) → specs.held state.new key ≡ specs.merged (specs.held state.old) entries key }
+{
+    let mut winners = Winners::empty();
+    for entry in entries {
+        winners.offer(state.data(), entry);
+    }
+    for winner in winners.into_entries() {
+        state.execute_set(winner);
+    }
+}
+
+pub fn merge_all(state: &mut CoreState, batches: Vec<Vec<Entry>>)
+    ensures in_turn { (key : List ℕ) → specs.held state.new key ≡ specs.merged_all (specs.held state.old) batches key }
+{
+    for batch in batches {
+        merge(state, batch);
+    }
+}
+
+/// `convergence` of formal/WavekvFormal/Lww.lean: two replicas that hold the same, and get the same
+/// entries in any order and number and split into any batches, hold the same again.
+pub fn two_replicas(a: &mut CoreState, b: &mut CoreState, xs: Vec<Vec<Entry>>, ys: Vec<Vec<Entry>>)
+    requires same_start { (key : List ℕ) → specs.held a.old key ≡ specs.held b.old key }
+    requires same_entries { specs.SameEntries (specs.joined xs) (specs.joined ys) }
+    requires coherent { specs.IsCoherent (specs.held a.old) (specs.joined xs) }
+    ensures converge { (key : List ℕ) → specs.held a.new key ≡ specs.held b.new key }
+{
+    merge_all(a, xs);
+    merge_all(b, ys);
+}

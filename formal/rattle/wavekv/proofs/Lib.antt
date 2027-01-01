@@ -1,25 +1,43 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Batch
+pub mod Converge
+
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
--- ---- ops/apply.rs
 from Prim.Native.Nat use ℕ
-from RattleGenerated.Prelude use ◌≡◌, ◌≢◌, Option, None, Some, List, true, inl, inr, [], ◌∷◌, ⊤
+from RattleGenerated.Prelude use ◌++◌, ◌≡◌, ◌≢◌, Option, None, Some, List, Bool, true, false, inl, inr, [], ◌∷◌, ⊤
 from Rattle.core.specs.Lemmas.Traits.Cmp use nat_total, text_total, then_total, total_on
+from Rattle.core.specs.Lemmas.Traits.Hash use default_hasher
 from Rattle.core.specs.Traits.Cmp use Equal, Ordering, IsTotalOrder, is_eq, list_cmp, nat_cmp
 from Rattle.std.specs.Collections.BTree use Ascends, altered, lookup
 from Rattle.std.specs.Lemmas.Ordered use lookup-inserted, lookup-removed
 from Rattle.wavekv.crate.needs use
+    node-batch-two_replicas-returns-clause-converge-goal,
+    node-winners-impl-Winners-into_entries-returns-clause-applied-goal,
+    node-winners-impl-Winners-place-in_bounds-value-goal,
+    node-winners-impl-Winners-place-returns-clause-placed-goal,
+    node-winners-impl-Winners-place-returns-clause-sound-goal,
+    node-winners-impl-Winners-winner-returns-clause-found-goal,
+    node-winners-impl-Winners-winner-returns-in_err-at-clause-found-goal,
     ops-apply-impl-CoreState-index_remove_for_key-returns-clause-others-goal,
     ops-apply-impl-CoreState-set-returns-clause-frees-goal,
     ops-apply-impl-CoreState-set-returns-clause-holds-goal,
     ops-apply-impl-CoreState-set-returns-clause-indexes-goal,
     ops-apply-impl-CoreState-set-returns-clause-keeps-goal,
-    ops-apply-impl-CoreState-set-returns-clause-others-goal
-from Rattle.wavekv.specs use Slot, slot_cmp, slot_of
+    ops-apply-impl-CoreState-set-returns-clause-others-goal,
+    ops-impl-CoreState-execute_set-returns-goal
+from Rattle.wavekv.crate.proofs.Batch use
+    all_set, apart_pushed, apart_set, at_place, first_pushed, first_set, no_place, place_inside, place_pushed, place_set, same_swapped
+from Rattle.wavekv.crate.proofs.Converge use as_one_batch, convergence
+from Rattle.wavekv.specs use AreApart, Slot, at, held, joined, merged, same_key, place_of, slot_cmp, slot_of
+use Rattle.std.specs.Collections.Hashed as Hashed
+from native.List use set
 from std.Bool use cond
-from std.Path use refl, fun_ext, subst, sym
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
+
+-- ---- ops/apply.rs
 
 text_itself : (x : List ℕ) → list_cmp nat_cmp x x ≡ Equal
 text_itself [] = refl
@@ -118,3 +136,95 @@ mod _ {𝓁} where
           known.borrow-index_remove_for_key.new.origin_index (alters.0).0.ascends (λ x y. grind) in
       let kept = known.index_remove_for_key.ensures.others slot (grind only (not_old, known.deref.ensures.value)) in
       grind only (finds, alters.1, kept, slot_same slot (slot_of entry), not_new, known.end-self, known.clone.ensures.value)
+
+-- ---- node/winners.rs
+
+pub node-winners-impl-Winners-winner-returns-in_err-at-clause-found {𝓁} :
+    node-winners-impl-Winners-winner-returns-in_err-at-clause-found-goal {𝓁}
+node-winners-impl-Winners-winner-returns-in_err-at-clause-found known =
+    let finds = known.get-at.ensures.value default_hasher in
+    let sound = known.requires.sound.0 known.args.key.now in
+    grind only (finds, sound, known.in_err-at.is, no_place known.args.key.now known.args.self.now.entries)
+
+pub node-winners-impl-Winners-winner-returns-clause-found {𝓁} : node-winners-impl-Winners-winner-returns-clause-found-goal {𝓁}
+node-winners-impl-Winners-winner-returns-clause-found known =
+    let finds = known.get-at.ensures.value default_hasher in
+    let sound = known.requires.sound.0 known.args.key.now in
+    let es = known.args.self.now.entries in
+    let at = known.in_ok-at.field-0.now in
+    let placed = at_place known.args.key.now es at (grind only (finds, sound, known.in_ok-at.is)) in
+    let inside = place_inside known.args.key.now es at (grind only (finds, sound, known.in_ok-at.is)) in
+    grind (placed, inside, known.get.ensures.value, known.deref.ensures.value)
+
+pub node-winners-impl-Winners-place-in_bounds-value {𝓁} : node-winners-impl-Winners-place-in_bounds-value-goal {𝓁}
+node-winners-impl-Winners-place-in_bounds-value known =
+    let key = known.args.entry.key in
+    let finds = known.get.ensures.value default_hasher in
+    let inside = place_inside key known.args.self.old.entries known.in-Some.field-0.now
+        (grind only (finds, known.requires.sound.0 key, known.in-Some.is)) in
+    grind only (inside, known.deref_mut.ensures.before)
+
+pub node-winners-impl-Winners-place-returns-clause-placed {𝓁} : node-winners-impl-Winners-place-returns-clause-placed-goal {𝓁}
+node-winners-impl-Winners-place-returns-clause-placed known key =
+    let entry = known.args.entry in
+    let es = known.args.self.old.entries in
+    let finds = known.get.ensures.value default_hasher in
+    let sound = known.requires.sound.0 entry.key in
+    elim known.match-get.branch [
+      inl way ↦
+        let is = first_set key es way.in-Some.field-0.now entry (grind only (finds, sound, way.in-Some.is)) in
+        grind only (is, known.end-self, way.self-entries-is, way.deref_mut.ensures.before, way.deref_mut.ensures.after, way.end-value)
+    | inr way ↦
+        let is = first_pushed key es entry (no_place entry.key es (grind only (finds, sound, way.in-None.is))) in
+        grind only (is, known.end-self, way.self-entries-is, way.push.ensures.value) ]
+
+pub node-winners-impl-Winners-place-returns-clause-sound {𝓁} : node-winners-impl-Winners-place-returns-clause-sound-goal {𝓁}
+node-winners-impl-Winners-place-returns-clause-sound known =
+    let entry = known.args.entry in
+    let es = known.args.self.old.entries in
+    let finds = known.get.ensures.value default_hasher in
+    let sound = known.requires.sound.0 entry.key in
+    elim known.match-get.branch [
+      inl way ↦
+        let at = way.in-Some.field-0.now in
+        let is_there : place_of entry.key es ≡ Some at = grind only (finds, sound, way.in-Some.is) in
+        let is_set : known.args.self.new.entries ≡ set es at entry =
+          grind only (known.end-self, way.self-entries-is, way.deref_mut.ensures.before, way.deref_mut.ensures.after, way.end-value) in
+        (λ key. grind only (is_set, place_set key es at entry is_there, known.requires.sound.0 key, known.end-self, way.self-index-is),
+          subst AreApart (sym is_set) (apart_set es at entry is_there known.requires.sound.1))
+    | inr way ↦
+        let is_new : place_of entry.key es ≡ None = grind only (finds, sound, way.in-None.is) in
+        let is_pushed : known.args.self.new.entries ≡ es ++ [ entry ] =
+          grind only (known.end-self, way.self-entries-is, way.push.ensures.value) in
+        let assigns = (way.insert.ensures.value default_hasher).1 in
+        (λ key. grind only (is_pushed, place_pushed key es entry is_new, known.requires.sound.0 key, assigns.lookups key,
+            same_swapped key entry.key, way.clone.ensures.value, way.len.ensures.value, known.end-self, way.self-index-is),
+          subst AreApart (sym is_pushed) (apart_pushed es entry (no_place entry.key es is_new) known.requires.sound.1)) ]
+
+pub node-winners-impl-Winners-into_entries-returns-clause-applied {𝓁} :
+    node-winners-impl-Winners-into_entries-returns-clause-applied-goal {𝓁}
+node-winners-impl-Winners-into_entries-returns-clause-applied known store key =
+    grind only (all_set (at store) known.args.self.entries key known.requires.sound.1)
+
+-- ---- node/batch.rt
+
+pub ops-impl-CoreState-execute_set-returns {𝓁} : ops-impl-CoreState-execute_set-returns-goal {𝓁}
+ops-impl-CoreState-execute_set-returns known key = by_case (same_key key known.args.entry.key) refl where
+  by_case : (b : Bool) → same_key key known.args.entry.key ≡ b
+      → held known.args.self.new key ≡ cond b (Some known.args.entry) (held known.args.self.old key)
+  by_case true same = ap (held known.args.self.new) (text_same key known.args.entry.key same) ∙ known.set.ensures.holds
+  by_case false other =
+      known.set.ensures.keeps key λ is. grind only (other, is, text_itself key)
+
+pub node-batch-two_replicas-returns-clause-converge {𝓁} : node-batch-two_replicas-returns-clause-converge-goal {𝓁}
+node-batch-two_replicas-returns-clause-converge known key =
+    let xs = known.args.xs in
+    let ys = known.args.ys in
+    let start : held known.args.a.old ≡ held known.args.b.old = fun_ext known.requires.same_start in
+    let same = convergence (held known.args.a.old) (joined xs) (joined ys) key known.requires.same_entries known.requires.coherent in
+    known.merge_all.ensures.in_turn key
+      ∙ ap (λ state. state key) (as_one_batch (held known.args.a.old) xs)
+      ∙ same
+      ∙ ap (λ state. merged state (joined ys) key) start
+      ∙ sym (ap (λ state. state key) (as_one_batch (held known.args.b.old) ys))
+      ∙ sym (known.merge_all-2.ensures.in_turn key)

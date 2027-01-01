@@ -1,0 +1,112 @@
+-- `merged` keeps the greatest entry that is in play, so the order and number of the entries don't matter.
+-- The steps are those of `best_isMax` and `isMax_unique` of formal/WavekvFormal/Lww.lean.
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use ◌≡◌, ◌⊎◌, inl, inr, Option, None, Some, List, Bool, true, false, cond, [], ◌∷◌, ◌++◌, ◌&&◌
+from Rattle.wavekv.types use types-Entry as Entry, types-Metadata as Metadata
+from Rattle.wavekv.specs use Has, InPlay, IsCoherent, SameEntries, State, after, is_older, joined, merged, merged_all, same_key, wins
+from Rattle.wavekv.crate.proofs.Batch use same_itself, same_text
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+not_itself : (x : Metadata) → is_older x x ≡ false
+not_itself x = grind
+
+not_both : (x y : Metadata) → is_older x y ≡ true → is_older y x ≡ false
+not_both x y older = grind only (older)
+
+not_older : (x y z : Metadata) → is_older x y ≡ false → is_older y z ≡ false → is_older x z ≡ false
+not_older x y z first second = grind only (first, second)
+
+same_rank : (x y : Metadata) → is_older x y ≡ false → is_older y x ≡ false → x ≡ y
+same_rank x y first second = grind only (first, second)
+
+-- No entry in play is greater than `best`, and `best` is one of them.
+abbrev IsBest : Option Entry → State → List Entry → List ℕ → Type 0
+IsBest None before es key = (e : Entry) → InPlay before es key e → ⊥
+IsBest (Some best) before es key =
+    InPlay before es key best × ((e : Entry) → InPlay before es key e → is_older best.meta e.meta ≡ false)
+
+mod _ (before : State) (x : Entry) (es : List Entry) (key : List ℕ) where
+  falls : (e : Entry) → InPlay (after before x) es key e → InPlay before (x ∷ es) key e
+  falls e (inr (has, is_key)) = inr (inr has, is_key)
+  falls e (inl is) = by_case (same_key key x.key && wins (before x.key) x) refl where
+    by_case : (b : Bool) → same_key key x.key && wins (before x.key) x ≡ b → InPlay before (x ∷ es) key e
+    by_case true so = inr (inl (grind only (is, so)), grind only (is, so, same_text key x.key))
+    by_case false not_so = inl (grind only (is, not_so))
+
+  -- Something in play after the step is at least as great.
+  abbrev Covers : Entry → Type 0
+  Covers e = (w : Entry) × InPlay (after before x) es key w × (is_older w.meta e.meta ≡ false)
+
+  covers_held : (e : Entry) → before key ≡ Some e → Covers e
+  covers_held e is = by_case (same_key key x.key && wins (before x.key) x) refl where
+    by_case : (b : Bool) → same_key key x.key && wins (before x.key) x ≡ b → Covers e
+    by_case true so =
+        let same = same_text key x.key (grind only (so)) in
+        (x, inl (grind only (so)), not_both e.meta x.meta (grind only (so, is, same)))
+    by_case false not_so = (e, inl (grind only (not_so, is)), not_itself e.meta)
+
+  covers_new : key ≡ x.key → Covers x
+  covers_new is_key = by_case (before key) refl where
+    by_case : (held : Option Entry) → before key ≡ held → Covers x
+    by_case None is = (x, inl (grind only (is, is_key, same_itself key)), not_itself x.meta)
+    by_case (Some old) is = by_age (is_older old.meta x.meta) refl where
+      by_age : (b : Bool) → is_older old.meta x.meta ≡ b → Covers x
+      by_age true older = (x, inl (grind only (is, is_key, older, same_itself key)), not_itself x.meta)
+      by_age false not_it = (old, inl (grind only (is, is_key, not_it, same_itself key)), not_it)
+
+  covers : (e : Entry) → InPlay before (x ∷ es) key e → Covers e
+  covers e (inl is) = covers_held e is
+  covers e (inr (inl is, is_key)) = subst Covers is (covers_new (grind only (is, is_key)))
+  covers e (inr (inr has, is_key)) = (e, inr (has, is_key), not_itself e.meta)
+
+  step : (best : Option Entry) → IsBest best (after before x) es key → IsBest best before (x ∷ es) key
+  step None nothing = λ e play. let found = covers e play in nothing found.0 found.1
+  step (Some best) (play_best, greatest) =
+      (falls best play_best, λ e play.
+        let found = covers e play in
+        not_older best.meta (found.0).meta e.meta (greatest found.0 found.1) found.2)
+
+merged_best : (before : State) (es : List Entry) (key : List ℕ) → IsBest (merged before es key) before es key
+merged_best before [] key = by_case (before key) refl where
+  by_case : (held : Option Entry) → before key ≡ held → IsBest held before [] key
+  by_case None is = nothing where
+    nothing : (e : Entry) → InPlay before [] key e → ⊥
+    nothing e (inl has) = grind only (is, has)
+    nothing e (inr (has, _)) = has
+  by_case (Some old) is = (inl is, unbeaten) where
+    unbeaten : (e : Entry) → InPlay before [] key e → is_older old.meta e.meta ≡ false
+    unbeaten e (inl has) = grind only (is, has, not_itself old.meta)
+    unbeaten e (inr (has, _)) = absurd has
+merged_best before (x ∷ es) key = step before x es key _ (merged_best (after before x) es key)
+
+mod _ (before : State) (xs ys : List Entry) (key : List ℕ)
+    (same : SameEntries xs ys) (coherent : IsCoherent before xs) where
+  there : (e : Entry) → InPlay before xs key e → InPlay before ys key e
+  there e (inl is) = inl is
+  there e (inr (has, is_key)) = inr ((same e).0 has, is_key)
+
+  back : (e : Entry) → InPlay before ys key e → InPlay before xs key e
+  back e (inl is) = inl is
+  back e (inr (has, is_key)) = inr ((same e).1 has, is_key)
+
+  only_one : (a b : Option Entry) → IsBest a before xs key → IsBest b before ys key → a ≡ b
+  only_one None None _ _ = refl
+  only_one None (Some b) nothing best = absurd (nothing b (back b best.0))
+  only_one (Some a) None best nothing = absurd (nothing a (there a best.0))
+  only_one (Some a) (Some b) best_a best_b =
+      ap Some (coherent key a b best_a.0 (back b best_b.0)
+        (same_rank a.meta b.meta (best_a.1 b (back b best_b.0)) (best_b.1 a (there a best_a.0))))
+
+  pub convergence : merged before xs key ≡ merged before ys key
+  convergence = only_one _ _ (merged_best before xs key) (merged_best before ys key)
+
+-- ---- Several batches
+
+merged_append : (before : State) (xs ys : List Entry) → merged before (xs ++ ys) ≡ merged (merged before xs) ys
+merged_append before [] ys = refl
+merged_append before (x ∷ xs) ys = merged_append (after before x) xs ys
+
+pub as_one_batch : (before : State) (batches : List (List Entry)) → merged_all before batches ≡ merged before (joined batches)
+as_one_batch before [] = refl
+as_one_batch before (batch ∷ rest) = as_one_batch (merged before batch) rest ∙ sym (merged_append before batch (joined rest))

@@ -20,6 +20,7 @@ STAMP = "now.max(existing.meta.timestamp.saturating_add(1))"
 SPENT = "self.next_seq.max(entry.meta.seq.saturating_add(1))"
 NEXT_SEQ = f"        if entry.meta.node == self.id {{\n            self.next_seq = {SPENT};\n        }}\n"
 END = "        self.data.insert(entry.key.clone(), entry);\n"
+PLACE = "        self.place(entry);\n"
 CLOSE = "                .remove(&(existing.meta.node, existing.meta.seq, key.to_string()));\n        }\n"
 
 # Name, file, the function and clause that refuse it or a text of the message, and the replacements
@@ -58,6 +59,20 @@ EDITS = [
     ("ack_reset_at_the_end", "ops/apply.rs", "bump_ack grows", [("(*slot).max(seq)", "if seq == u64::MAX { 0 } else { (*slot).max(seq) }")]),
     ("ack_drops_own", "ops/apply.rs", "bump_ack others", [(SLOT, SLOT + "        if origin != self.id {\n            self.acks.remove(&self.id);\n        }\n")]),
     ("ack_forgets_peer", "ops/apply.rs", "bump_ack rest", [(SLOT, SLOT + "        self.peer_acks.remove(&origin);\n")]),
+    ("size_without_key", "node/winners.rs", "entry_storage_bytes size", [("entry.key.len() + ", "")]),
+    ("empty_with_index", "node/winners.rs", "empty sound", [("index: HashMap::new()", "index: HashMap::from([(String::new(), 0)])")]),
+    ("empty_with_entry", "node/winners.rs", "empty none", [("entries: Vec::new()", "entries: vec![Entry {\n                key: String::new(),\n                value: None,\n                meta: crate::types::Metadata {\n                    node: 0,\n                    seq: 0,\n                    timestamp: 0,\n                },\n            }]")]),
+    ("winner_of_other_key", "node/winners.rs", "winner found", [("self.entries.get(at)", "self.entries.get(at.saturating_sub(1))")]),
+    ("offer_forgets_index", "node/winners.rs", "offer sound", [(PLACE, PLACE + "        self.index.clear();\n")]),
+    ("offer_against_data_only", "node/winners.rs", "offer step", [("self.winner(&entry.key).or_else(|| data.get(&entry.key))", "data.get(&entry.key)")]),
+    ("offer_against_data_first", "node/winners.rs", "offer step", [("self.winner(&entry.key).or_else(|| data.get(&entry.key))", "data.get(&entry.key).or_else(|| self.winner(&entry.key))")]),
+    ("offer_against_batch_only", "node/winners.rs", "offer step", [("self.winner(&entry.key).or_else(|| data.get(&entry.key))", "self.winner(&entry.key)")]),
+    ("offer_keeps_older", "node/winners.rs", "offer step", [("if !beats(", "if beats(")]),
+    ("offer_not_counted", "node/winners.rs", "offer change", [("        Some(change)", "        Some(change).filter(|it| it.bytes > 0)")]),
+    ("offer_forgets_replaced", "node/winners.rs", "offer change", [("previous.map(entry_storage_bytes)", "None")]),
+    ("place_index_off", "node/winners.rs", "place sound", [("self.entries.len())", "self.entries.len().saturating_sub(1))")]),
+    ("place_drops_others", "node/winners.rs", "place placed", [("                self.entries.push", "                self.entries.clear();\n                self.entries.push")]),
+    ("result_is_empty", "node/winners.rs", "into_entries applied", [("        self.entries\n    }", "        Vec::new()\n    }")]),
     # Each function returns, for every input.
     ("beats_panics", "lww.rs", "lww-beats-panics_only_if", [("    match current {\n        Some(current)", "    assert!(candidate.meta.timestamp < i64::MAX);\n    match current {\n        Some(current)")]),
     ("set_panics", "ops/apply.rs", "CoreState-set-panics_only_if", [(NEXT_SEQ, "        if entry.meta.seq == u64::MAX {\n            panic!();\n        }\n" + NEXT_SEQ)]),
