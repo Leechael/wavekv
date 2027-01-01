@@ -410,6 +410,10 @@ pub struct Limits {
 }
 ```
 
+Independent of these limits, an entry with seq `u64::MAX` is refused. No node hands
+that seq out: a local write fails with an error once the seqs below it are used up.
+For the same reason an ack of `u64::MAX` is ignored, from a peer and from disk.
+
 Rejected entries are counted and reported per prefix/origin (Section 3.11);
 under R1 a rejection blocks ack adoption for the round, so a peer persistently
 sending inadmissible data keeps its acks parked rather than silently losing

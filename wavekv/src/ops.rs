@@ -3,6 +3,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 
+/// Drop claims to cover seq `u64::MAX`. No node hands that seq out, so no honest ack can
+/// reach it, and believing one would hide every write of that origin.
+pub(crate) fn drop_impossible_acks(acks: &mut HashMap<NodeId, u64>) {
+    acks.retain(|_, seq| *seq != u64::MAX);
+}
+
 /// Atomic state operations - lowest level instructions that mutate CoreState
 ///
 /// # Wire compatibility
@@ -130,7 +136,8 @@ pub struct CoreState {
     /// been heard from is still a known peer (it pins tombstone GC).
     members: Vec<NodeId>,
 
-    /// Sequence generator for this node's log IDs.
+    /// Sequence generator for this node's log IDs. `u64::MAX` means exhausted: it is
+    /// never handed out, so that "one past the highest used" always exists.
     next_seq: u64,
 
     /// This node's id. Needed to project `peer_acks` back into v1's `PeerState.peer_ack`
@@ -228,6 +235,9 @@ impl CoreState {
             StateOp::UpdatePeerAck {
                 peer_id, ack_seq, ..
             } => {
+                if ack_seq == u64::MAX {
+                    return;
+                }
                 let my_id = self.id;
                 let slot = self.peer_acks.entry(peer_id).or_default();
                 let current = slot.entry(my_id).or_insert(0);
@@ -269,7 +279,7 @@ impl CoreState {
                 self.acks.remove(&peer_id);
             }
             StateOp::IncrementSeq => {
-                self.next_seq += 1;
+                self.next_seq = self.next_seq.saturating_add(1);
             }
             StateOp::SetNextSeq(seq) => {
                 self.next_seq = self.next_seq.max(seq);
@@ -279,7 +289,12 @@ impl CoreState {
 
     /// Raise `acks[origin]` monotonically. Lowering an ack is never done implicitly;
     /// see [`CoreState::reset_ack`] for the deliberate repair path.
+    ///
+    /// `u64::MAX` is ignored: no node hands that seq out, so nobody can cover it.
     pub fn bump_ack(&mut self, origin: NodeId, seq: u64) {
+        if seq == u64::MAX {
+            return;
+        }
         let slot = self.acks.entry(origin).or_insert(0);
         *slot = (*slot).max(seq);
     }
@@ -313,7 +328,8 @@ impl CoreState {
         }
     }
 
-    pub fn record_peer_acks(&mut self, peer: NodeId, acks: HashMap<NodeId, u64>) {
+    pub fn record_peer_acks(&mut self, peer: NodeId, mut acks: HashMap<NodeId, u64>) {
+        drop_impossible_acks(&mut acks);
         self.peer_acks.insert(peer, acks);
     }
 
@@ -406,11 +422,13 @@ impl<'de> Deserialize<'de> for CoreState {
         let mut members: Vec<NodeId> = Vec::new();
         for (&node, peer_state) in &repr.peers {
             members.push(node);
-            let mut ack = peer_state.local_ack;
+            // An earlier version may have stored an ack of `u64::MAX`; see `bump_ack`.
+            let possible = |seq: &u64| *seq != u64::MAX;
+            let mut ack = Some(peer_state.local_ack).filter(possible).unwrap_or(0);
             // A v1 snapshot may carry log entries beyond local_ack; they are covered
             // data, so fold them in rather than re-requesting them.
             for entry in &peer_state.log {
-                if entry.meta.node == node {
+                if entry.meta.node == node && possible(&entry.meta.seq) {
                     ack = ack.max(entry.meta.seq);
                 }
             }

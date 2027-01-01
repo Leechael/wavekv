@@ -327,6 +327,14 @@ mod tests {
     }
 
     #[test]
+    fn the_scan_ends_after_the_greatest_index_key() {
+        let (data, index) = build(vec![entry("k", NodeId::MAX, u64::MAX)]);
+        let delta = compute_delta(&data, &index, &HashMap::new(), None, 10, usize::MAX);
+        assert_eq!(delta.entries.len(), 1, "the entry is sent once");
+        assert!(delta.page.is_none(), "and nothing follows it");
+    }
+
+    #[test]
     fn an_oversized_entry_still_makes_progress() {
         let big = Entry::new(
             "big".to_string(),

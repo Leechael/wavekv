@@ -1,7 +1,7 @@
 use crate::admission::{Admission, NodeConfig};
 use crate::delta::compute_delta;
 use crate::digest::StateDigest;
-use crate::ops::{CoreState, StateOp};
+use crate::ops::{drop_impossible_acks, CoreState, StateOp};
 use crate::sync::{SyncEnvelope, SyncMessage, SyncResponse};
 use crate::types::{compare_entries, Entry, Metadata, NodeId};
 use crate::wal::WriteAheadLog;
@@ -493,6 +493,12 @@ impl NodeState {
     /// figure is the larger of the two, and it would reject what this check
     /// correctly admitted.
     fn admit(&self, entry: &Entry, now_ms: i64, staged: &StagedBatch) -> Admission {
+        // No node hands this seq out (see `alloc_entry_meta`), so no write can carry it.
+        if entry.meta.seq == u64::MAX {
+            return Admission::Reject {
+                reason: "seq is out of range",
+            };
+        }
         if let Admission::Reject { reason } = self.config.limits.check_entry(entry) {
             return Admission::Reject { reason };
         }
@@ -749,7 +755,8 @@ impl NodeState {
     /// Handle an inbound request envelope and produce the response (responder side).
     pub fn handle_envelope(&mut self, env: SyncEnvelope, uuid: Vec<u8>) -> Result<SyncEnvelope> {
         let peer = env.sender_id;
-        let requested_acks = env.acks.clone();
+        let mut requested_acks = env.acks.clone();
+        drop_impossible_acks(&mut requested_acks);
         let resume_from = env.resume_from;
         let reset = env.reset_acks;
         let adoption_allowed = env.permits_ack_adoption();
@@ -874,7 +881,8 @@ impl NodeState {
     /// flag's nominal meaning ("this is a full dump").
     pub fn handle_sync_v1(&mut self, msg: SyncMessage) -> Result<SyncResponse> {
         let peer = msg.sender_id;
-        let requested = msg.sender_ack.clone();
+        let mut requested = msg.sender_ack.clone();
+        drop_impossible_acks(&mut requested);
 
         // Merge everything the v1 peer pushed. v1's gap concept does not apply here: a
         // hole is a superseded write, and INV — not contiguity — governs ack movement.
@@ -939,15 +947,24 @@ impl NodeState {
     /// Stamp a local write of `key` with wall time, but strictly above the entry
     /// held for it: a write must beat what its writer has already seen, or it would
     /// win here while losing on every peer, which already covers the held entry.
-    fn alloc_entry_meta(&mut self, key: &str) -> Metadata {
+    ///
+    /// Fails once this node's seqs are used up: peers take a reused seq for one they
+    /// already cover, so the write would be lost without an error.
+    fn alloc_entry_meta(&mut self, key: &str) -> Result<Metadata> {
         let seq = self.core.next_seq();
+        if seq == u64::MAX {
+            bail!(
+                "no sequence number left for a local write on node {}",
+                self.id
+            );
+        }
         self.core.execute(StateOp::IncrementSeq);
         let now = Utc::now().timestamp_millis();
         let timestamp = match self.core.data().get(key) {
             Some(existing) => now.max(existing.meta.timestamp.saturating_add(1)),
             None => now,
         };
-        Metadata::new(self.id, seq, timestamp)
+        Ok(Metadata::new(self.id, seq, timestamp))
     }
 
     fn record_own_write(&mut self, entry: &Entry) {
@@ -965,7 +982,7 @@ impl NodeState {
     }
 
     pub fn put(&mut self, key: String, value: impl Into<Vec<u8>>) -> Result<Entry> {
-        let meta = self.alloc_entry_meta(&key);
+        let meta = self.alloc_entry_meta(&key)?;
         let entry = Entry::new(key, Some(value.into()), meta);
         self.execute_ops(vec![StateOp::Set(entry.clone())])?;
         self.record_own_write(&entry);
@@ -978,7 +995,7 @@ impl NodeState {
     }
 
     pub fn delete(&mut self, key: String) -> Result<Option<Entry>> {
-        let meta = self.alloc_entry_meta(&key);
+        let meta = self.alloc_entry_meta(&key)?;
         let tombstone = Entry::new(key.clone(), None, meta);
         let previous = self.core.data().get(&key).cloned();
         self.execute_ops(vec![StateOp::Set(tombstone.clone())])?;
@@ -1176,7 +1193,8 @@ impl NodeState {
         // the new write out as "already seen" with no error anywhere.
         let max_own = self.core.max_own_seq().max(self.core.ack_for(self.id));
         if max_own > 0 {
-            self.core.execute(StateOp::SetNextSeq(max_own + 1));
+            self.core
+                .execute(StateOp::SetNextSeq(max_own.saturating_add(1)));
         }
     }
 
@@ -1857,6 +1875,163 @@ mod batch_admission_tests {
             key.to_string(),
             vec![0u8; len],
         )
+    }
+
+    fn with_seq(node: NodeId, seq: u64) -> Entry {
+        let now = Utc::now().timestamp_millis();
+        Entry::new_put(Metadata::new(node, seq, now), "k".into(), b"v".to_vec())
+    }
+
+    #[test]
+    fn the_greatest_seq_is_refused_from_a_peer() {
+        for origin in [1, 2, NodeId::MAX] {
+            let node = Node::new(1, vec![2]);
+            assert!(node.write().sync(with_seq(origin, u64::MAX)).is_err());
+            assert_eq!(
+                node.write().merge_batch(vec![with_seq(origin, u64::MAX)]),
+                (0, 1, false)
+            );
+            assert!(node.read().get("k").is_none());
+            assert!(node.write().sync(with_seq(origin, u64::MAX - 1)).unwrap());
+        }
+    }
+
+    /// An earlier version may have stored such an entry. The node has to start with it,
+    /// and to refuse local writes rather than hand out spent seqs again.
+    #[test]
+    fn a_stored_entry_with_the_greatest_seq_does_not_fail_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Node::new_with_persistence(1, vec![], dir.path()).unwrap();
+        open()
+            .write()
+            .execute_ops(vec![StateOp::Set(with_seq(1, u64::MAX))])
+            .unwrap();
+
+        for from in ["wal", "snapshot"] {
+            let node = open();
+            assert!(node.read().get("k").is_some(), "restarted from the {from}");
+            assert_eq!(node.read().get_next_seq(), u64::MAX);
+            assert!(node.write().put("new".into(), b"v".to_vec()).is_err());
+            assert!(node.write().delete("k".into()).is_err());
+            assert_eq!(node.read().get_next_seq(), u64::MAX);
+            assert!(node.read().get("new").is_none());
+            assert!(node.read().get("k").is_some());
+            node.persist().unwrap();
+        }
+    }
+
+    /// Nothing was ever written under the greatest seq, so nobody can cover it. A claim of
+    /// it would hide every write of that node, and for our own id use up our seqs at the
+    /// next start.
+    #[test]
+    fn a_claim_to_cover_the_greatest_seq_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Node::new_with_persistence(1, vec![2], dir.path()).unwrap();
+        let claims = HashMap::from([(1, u64::MAX), (3, u64::MAX), (4, 7)]);
+        let node = open();
+        node.write().put("mine".into(), b"v".to_vec()).unwrap();
+
+        // On every way in: a request, a response, and both of the v1 shim's.
+        let mut env = SyncEnvelope::new(2, vec![]);
+        env.acks = claims.clone();
+        let response = node.write().handle_envelope(env.clone(), vec![]).unwrap();
+        assert_eq!(response.entries.len(), 1, "the claim filters nothing");
+        assert!(node.write().apply_envelope(env).unwrap().acks_adopted);
+        let response = node
+            .write()
+            .handle_sync_v1(SyncMessage {
+                sender_id: 2,
+                sender_uuid: vec![],
+                sender_ack: claims.clone(),
+                entries: vec![],
+            })
+            .unwrap();
+        assert_eq!(response.entries.len(), 1);
+        node.write()
+            .apply_v1_response(SyncResponse {
+                peer_id: 2,
+                entries: vec![],
+                progress: claims,
+                is_snapshot: true,
+            })
+            .unwrap();
+
+        let acks = HashMap::from([(1, 1), (4, 7)]);
+        assert_eq!(node.read().acks_snapshot(), acks);
+        assert_eq!(
+            node.read().core.peer_acks_for(2),
+            Some(&HashMap::from([(4, 7)])),
+            "nor does it count for the tombstone watermark"
+        );
+
+        node.persist().unwrap();
+        drop(node);
+        let node = open();
+        let entry = node.write().put("after".into(), b"v".to_vec()).unwrap();
+        assert_eq!(entry.meta.seq, 2);
+    }
+
+    /// An earlier version may have stored such a claim as well.
+    #[test]
+    fn a_stored_claim_of_the_greatest_seq_is_ignored() {
+        use crate::types::PeerState;
+        use std::collections::{BTreeMap, VecDeque};
+
+        // The snapshot container, spelled out: this version would not write these acks.
+        let dir = tempfile::tempdir().unwrap();
+        let peer = |local_ack, log: Vec<Entry>| PeerState {
+            local_ack,
+            peer_ack: u64::MAX,
+            log: VecDeque::from(log),
+        };
+        let peers = HashMap::from([
+            (1, peer(u64::MAX, vec![])),
+            (2, peer(u64::MAX, vec![])),
+            (3, peer(4, vec![with_seq(3, u64::MAX)])),
+        ]);
+        let core = (BTreeMap::<String, Entry>::new(), peers, 9u64);
+        let snapshot = (SnapshotFile::MAGIC, SnapshotFile::VERSION, 1u32, core);
+        fs::write(
+            dir.path().join("node_1.snapshot"),
+            rmp_serde::to_vec(&snapshot).unwrap(),
+        )
+        .unwrap();
+        // And the ack records of a v1 log.
+        let mut wal = WriteAheadLog::new(dir.path().join("node_1.wal"), 1).unwrap();
+        wal.write_ops(&[
+            StateOp::UpdateLocalAck {
+                peer_id: 1,
+                ack_seq: u64::MAX,
+                monotonic: true,
+            },
+            StateOp::UpdatePeerAck {
+                peer_id: 2,
+                ack_seq: u64::MAX,
+                monotonic: true,
+            },
+            StateOp::PushPeerLog {
+                peer_id: 2,
+                entry: with_seq(2, u64::MAX),
+                max_entries: 1,
+            },
+        ])
+        .unwrap();
+        drop(wal);
+
+        let node = Node::new_with_persistence(1, vec![2], dir.path()).unwrap();
+        for (origin, ack) in [(1, 0), (2, 0), (3, 4)] {
+            assert_eq!(node.read().core.ack_for(origin), ack, "origin {origin}");
+        }
+        assert!(
+            node.read()
+                .core
+                .peer_acks()
+                .values()
+                .all(|acks| !acks.values().any(|ack| *ack == u64::MAX)),
+            "the replayed report of a peer"
+        );
+        let entry = node.write().put("new".into(), b"v".to_vec()).unwrap();
+        assert_eq!(entry.meta.seq, 9, "the stored next_seq still counts");
     }
 
     /// A round that frees more than it adds must not be refused for want of the
