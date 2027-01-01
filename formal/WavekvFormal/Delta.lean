@@ -19,7 +19,9 @@ Proven:
 
 Assumptions: `idx` is strictly sorted (it is a `BTreeMap` key sequence) and does not
 change between pages; `origin_index` agrees with `data` (the `debug_assert!` branch is
-unreachable).
+unreachable). In the code the index can change between pages, so a paged round can miss
+writes merged while it runs. `sync.rs` therefore adopts the lowest acks that any page
+reported, which don't cover such writes; that argument is not modeled.
 
 Modeling gap: `u32`/`u64` are `Nat`, so the `checked_add` overflow branches (cursor at
 `u64::MAX`, origin `u32::MAX`) are not modeled. `entry_weight(data[key])` is an

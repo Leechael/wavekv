@@ -590,6 +590,20 @@ impl<Net: ExchangeInterface + Clone> SyncManager<Net> {
             link.probed_at = Some(Instant::now());
         });
 
+        // What a paged round may adopt: per node, the lowest ack that any page reported.
+        //
+        // Each page is cut from the responder's state at that moment. A write merged
+        // between two pages may sort before the cursor and so be in no page, while the
+        // last page's acks can already claim it; the first page's acks predate it. What
+        // they cover was live when that page was cut (or superseded by something that
+        // was), so it is in a page, already covered by `request_acks`, or overwritten
+        // during the round. An overwriting write beat all the responder held for the key,
+        // so the first page's acks do not cover it: unless we have it already, it is in a
+        // later page or stays above our acks, and is owed to us by whoever holds it.
+        //
+        // A later page reports less if the responder lost its store during the round. The
+        // remaining pages then lack what the first page promised.
+        let mut round_acks = response.acks.clone();
         let outcome = self.store.write().apply_envelope(response)?;
         // R1 spans the whole round: a refusal on any page must block adoption on the
         // final one, and only the loop below can remember that.
@@ -634,7 +648,7 @@ impl<Net: ExchangeInterface + Clone> SyncManager<Net> {
             };
             request.resume_from = Some(cursor);
             request.acks = request_acks.clone();
-            let Some(response) =
+            let Some(mut response) =
                 tokio::time::timeout(timeout, self.app.sync_v2_to(&self.store, peer, request))
                     .await
                     .map_err(|_| {
@@ -643,6 +657,11 @@ impl<Net: ExchangeInterface + Clone> SyncManager<Net> {
             else {
                 break;
             };
+            round_acks.retain(|node, ack| {
+                *ack = (*ack).min(response.acks.get(node).copied().unwrap_or(0));
+                *ack > 0
+            });
+            response.acks = round_acks.clone();
             let paged = self
                 .store
                 .write()

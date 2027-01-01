@@ -1528,6 +1528,169 @@ async fn a_refusal_on_an_early_page_blocks_adoption_at_the_end_of_the_round() {
     );
 }
 
+/// A link whose responder changes during a paged round.
+#[derive(Clone)]
+struct ChangesBetweenPages {
+    first_page: DirectLink,
+    later_pages: DirectLink,
+    /// Runs on the responder just before it answers the first resumed request.
+    change: fn(&Node),
+    resumed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::sync::ExchangeInterface for ChangesBetweenPages {
+    fn uuid(&self) -> Vec<u8> {
+        self.first_page.uuid()
+    }
+    async fn sync_to(
+        &self,
+        _n: &Node,
+        _p: NodeId,
+        _m: crate::sync::SyncMessage,
+    ) -> anyhow::Result<crate::sync::SyncResponse> {
+        anyhow::bail!("v2 only")
+    }
+    async fn sync_v2_to(
+        &self,
+        node: &Node,
+        peer: NodeId,
+        env: crate::sync::SyncEnvelope,
+    ) -> anyhow::Result<Option<crate::sync::SyncEnvelope>> {
+        if env.resume_from.is_none() {
+            return self.first_page.sync_v2_to(node, peer, env).await;
+        }
+        let nth = self
+            .resumed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if nth == 0 {
+            (self.change)(self.later_pages.target.node());
+        }
+        self.later_pages.sync_v2_to(node, peer, env).await
+    }
+}
+
+/// Node 1 as node 2's responder, with two entries per page.
+fn paging_responder() -> DirectLink {
+    let node = Node::with_config(
+        1,
+        vec![2],
+        crate::admission::NodeConfig {
+            max_delta_entries: 2,
+            ..Default::default()
+        },
+    );
+    DirectLink {
+        me: 2,
+        target: PeerEndpoint {
+            manager: Arc::new(SyncManager::new(node.clone(), Answering(1))),
+            node,
+        },
+    }
+}
+
+/// Entries of node 3, whose id sorts after the responder's own, with full coverage.
+fn six_entries_of_node_3() -> crate::sync::SyncEnvelope {
+    let mut env = crate::sync::SyncEnvelope::new(3, uuid_for(3));
+    env.acks.insert(3, 6);
+    env.entries = (1..=6)
+        .map(|seq| Entry::new_put(Metadata::new(3, seq, 1000), format!("k{seq}"), vec![]))
+        .collect();
+    env
+}
+
+/// Each page is cut from the responder's state at that moment, so a write that lands
+/// between two pages, at an index position before the cursor, is in none of them. The
+/// requester must not end the round claiming to cover it.
+#[tokio::test]
+async fn a_write_between_two_pages_is_not_claimed_by_the_round() {
+    let link = paging_responder();
+    let store = link.target.node().clone();
+    store
+        .write()
+        .handle_envelope(six_entries_of_node_3(), uuid_for(1))
+        .unwrap();
+
+    let requester = Node::new(2, vec![1]);
+    let resumed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sync = SyncManager::new(
+        requester.clone(),
+        ChangesBetweenPages {
+            first_page: link.clone(),
+            later_pages: link,
+            change: |responder| {
+                let mut responder = responder.write();
+                responder.put("late".into(), b"new key".to_vec()).unwrap();
+                responder.put("k4".into(), b"overwritten".to_vec()).unwrap();
+            },
+            resumed: resumed.clone(),
+        },
+    );
+
+    sync.bootstrap().await.unwrap();
+    assert_eq!(
+        resumed.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the round has three pages"
+    );
+    assert!(
+        requester.read().get("late").is_none() && requester.read().get("k4").is_none(),
+        "the fixture depends on both writes missing every page"
+    );
+    let acks = requester.read().acks_snapshot();
+    assert_eq!(
+        acks.get(&1).copied().unwrap_or(0),
+        0,
+        "the round delivered none of the responder's own writes"
+    );
+    assert_eq!(
+        acks.get(&3).copied(),
+        Some(6),
+        "what every page reported is still adopted"
+    );
+
+    sync.bootstrap().await.unwrap();
+    assert!(requester.read().get("late").is_some());
+    assert_eq!(
+        requester.state_digest(),
+        store.state_digest(),
+        "the next round delivers what the paged one missed"
+    );
+}
+
+/// The first page promises what the later ones were to carry. A responder that comes
+/// back empty in between no longer has it, so the promise must not be adopted.
+#[tokio::test]
+async fn a_responder_that_lost_its_store_between_two_pages_is_not_believed() {
+    let link = paging_responder();
+    link.target
+        .node()
+        .write()
+        .handle_envelope(six_entries_of_node_3(), uuid_for(1))
+        .unwrap();
+
+    let requester = Node::new(2, vec![1]);
+    let sync = SyncManager::new(
+        requester.clone(),
+        ChangesBetweenPages {
+            first_page: link,
+            later_pages: paging_responder(),
+            change: |_| {},
+            resumed: Default::default(),
+        },
+    );
+    sync.bootstrap().await.unwrap();
+
+    assert_eq!(requester.read().status().n_kvs, 2, "only the first page");
+    assert!(
+        requester
+            .read()
+            .acks_snapshot()
+            .values()
+            .all(|ack| *ack == 0),
+        "the round ended without the entries the first page promised"
+    );
+}
+
 /// The divergence check compares our digest against the one the responder volunteers.
 /// Putting our digest in the *request* therefore tells the responder the exact value it
 /// needs to appear healthy: echo it, and `digest_match` is `Some(true)` every round, so
