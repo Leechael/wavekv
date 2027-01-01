@@ -5,8 +5,8 @@ import WavekvFormal.Metadata
 
 Models:
 * `wavekv/src/types.rs`: `struct Entry` (a tombstone is `value = None`).
-* `wavekv/src/node.rs`: `fn beats`, and the merge half of `NodeState::sync`
-  (`beats` then `StateOp::Set`).
+* `wavekv/src/lww.rs`: `fn beats`; `wavekv/src/node.rs`: the merge half of
+  `NodeState::sync` (`beats` then `StateOp::Set`).
 * `wavekv/src/ops.rs`: `CoreState::execute`, arm `StateOp::Set` (an unconditional
   insert into `data`).
 

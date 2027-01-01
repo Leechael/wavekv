@@ -1,0 +1,26 @@
+//! `Entry` and `Metadata` of wavekv/src/types.rs. link.py compares them.
+
+pub type NodeId = u32;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Metadata {
+    pub node: NodeId,
+    pub seq: u64,
+    pub timestamp: i64,
+}
+
+// What `#[derive(PartialEq, Eq)]` means. A proof can't name the derived one.
+impl PartialEq for Metadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node && self.seq == other.seq && self.timestamp == other.timestamp
+    }
+}
+
+impl Eq for Metadata {}
+
+#[derive(Drop)]
+pub struct Entry {
+    pub key: String,
+    pub value: Option<Vec<u8>>,
+    pub meta: Metadata,
+}

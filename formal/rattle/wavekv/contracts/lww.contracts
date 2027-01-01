@@ -1,0 +1,15 @@
+# Their contract is `lww-impl-Ord-for-Metadata-cmp` in specs/Impls.antt.
+@trait fn partial_cmp(&self, other: &Self) -> Option<Ordering>
+@trait fn cmp(&self, other: &Self) -> Ordering
+@pub fn compare_entries(entry1: &Entry, entry2: &Entry) -> Ordering
+    ensures less { result ≡ specs.Less ↔ specs.Lex entry1.now.meta entry2.now.meta }
+    ensures equal { result ≡ specs.Equal ↔ entry1.now.meta ≡ entry2.now.meta }
+    ensures greater { result ≡ specs.Greater ↔ specs.Lex entry2.now.meta entry1.now.meta }
+@pub(crate) fn beats(current: Option<&Entry>, candidate: &Entry) -> bool
+    ensures empty { current ≡ None → result ≡ true }
+    ensures newer { (held : _) → current ≡ Some held → (result ≡ true) ↔ specs.Lex held.now.meta candidate.now.meta }
+@pub(crate) fn stamp(now: i64, held: Option<&Entry>) -> i64
+    ensures clock { now ≤ℤ result }
+    ensures newer { (it : _) → held ≡ Some it → it.now.meta.timestamp <ℤ pos (2 ^ 63 - 1) → it.now.meta.timestamp <ℤ result }
+    ensures value { held ≡ None → result ≡ now }
+    ensures least { (it : _) → held ≡ Some it → (result ≡ now) ⊎ specs.AtMostNext it.now.meta.timestamp result }

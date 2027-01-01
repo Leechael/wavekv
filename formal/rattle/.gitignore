@@ -1,0 +1,4 @@
+# verify.sh writes these from wavekv/src
+/wavekv/src/lww.rt
+/wavekv/src/ops/
+/wavekv/target/

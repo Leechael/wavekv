@@ -1,0 +1,32 @@
+use Rattle.wavekv.crate.impls as impls
+use Rattle.core.specs.Traits.Cmp as cmp
+use Rattle.core.specs.Lemmas.Traits.Cmp as laws
+use Rattle.core.specs.Lemmas.Traits.PartialCmp as partial_laws
+from Rattle.wavekv.types use types-Metadata as Metadata
+from std.Option use some
+from std.Path use refl, subst, ◌≡◌
+
+pub lww-impl-Ord-for-Metadata-total : cmp.IsTotalOrder impls.lww-impl-Ord-for-Metadata-cmp
+lww-impl-Ord-for-Metadata-total =
+    laws.then_total (laws.total_on (λ (it : Metadata). it.timestamp) laws.int_total)
+      (laws.then_total (laws.total_on (λ (it : Metadata). it.node) laws.nat_total)
+        (laws.total_on (λ (it : Metadata). it.seq) laws.nat_total))
+
+pub lww-impl-Ord-for-Metadata-matches_partial_cmp :
+    (x y : Metadata) → impls.lww-impl-PartialOrd-for-Metadata-partial_cmp x y ≡ some
+      (impls.lww-impl-Ord-for-Metadata-cmp x y)
+lww-impl-Ord-for-Metadata-matches_partial_cmp _ _ = refl
+
+pub lww-impl-Ord-for-Metadata-matches_eq :
+    (x y : Metadata) → impls.types-impl-PartialEq-for-Metadata-eq x y ≡ cmp.is_eq (impls.lww-impl-Ord-for-Metadata-cmp x y)
+lww-impl-Ord-for-Metadata-matches_eq x y = refl
+
+pub lww-impl-PartialOrd-for-Metadata-laws :
+    cmp.IsPartialOrder impls.types-impl-PartialEq-for-Metadata-eq impls.lww-impl-PartialOrd-for-Metadata-partial_cmp
+lww-impl-PartialOrd-for-Metadata-laws = partial_laws.of_total lww-impl-Ord-for-Metadata-total
+
+pub types-impl-PartialEq-for-Metadata-laws : cmp.IsPartialEquivalence impls.types-impl-PartialEq-for-Metadata-eq
+types-impl-PartialEq-for-Metadata-laws = partial_laws.of_ties lww-impl-Ord-for-Metadata-total
+
+pub types-impl-Eq-for-Metadata-laws : cmp.IsEquivalence impls.types-impl-PartialEq-for-Metadata-eq
+types-impl-Eq-for-Metadata-laws = laws.ties lww-impl-Ord-for-Metadata-total

@@ -1,5 +1,10 @@
 # Formal proofs of the wavekv replication core
 
+There are two kinds. `WavekvFormal` has Lean proofs about hand-written models of the code.
+`rattle` has proofs about a part of the Rust code itself, see [below](#proofs-of-the-rust-code).
+
+## Lean models
+
 Lean 4 models of the pure core of `wavekv/src` (as of wavekv 2.2.0), with
 machine-checked proofs.
 Core Lean only (no Mathlib). No `sorry`, `axiom`, `native_decide`, or unchecked code.
@@ -13,8 +18,8 @@ cd formal && lake build
 
 | Module | Rust | Main results |
 | --- | --- | --- |
-| `Metadata` | `types.rs`: `impl Ord for Metadata` | the `(timestamp, node, seq)` comparison is a total order |
-| `Lww` | `node.rs`: `beats`, `sync`; `ops.rs`: `execute(Set)` | per-key and whole-state merge is a join-semilattice; `convergence` (strong eventual consistency) |
+| `Metadata` | `lww.rs`: `impl Ord for Metadata` | the `(timestamp, node, seq)` comparison is a total order |
+| `Lww` | `lww.rs`: `beats`; `node.rs`: `sync`; `ops.rs`: `execute(Set)` | per-key and whole-state merge is a join-semilattice; `convergence` (strong eventual consistency) |
 | `MergeBatch` | `node.rs`: `merge_batch`, `StagedBatch`, `alloc_entry_meta`, `put`/`delete`; `admission.rs`: `check_clock` | the staged batch equals one-at-a-time merge; convergence under entry-only admission; a counterexample for clock admission; local writes always beat the held entry, so convergence includes them |
 | `Delta` | `delta.rs`: `compute_delta` | resuming from each page cursor yields exactly the owed entries, once each |
 | `TombstoneGc` | `node.rs`: `collect_tombstone_garbage` (two-phase `gc_marked`); `ops.rs`: `execute(Clear)` | GC clears only tombstones that every peer acked and the previous call marked; no older value is ever held again under the delivery bound |
@@ -27,7 +32,7 @@ gap between model and code. Several Rust unit tests are restated as `example`s.
 
 These are explicit hypotheses of the theorems that use them, never axioms:
 
-- **Coherence:** a `(node, seq)` pair is never reused with a different entry
+- **Coherence:** a `(timestamp, node, seq)` is never used for two different entries
   (`Coherent`, `BatchCoherent`).
 - **Ack soundness:** a peer's reported ack means it holds the acknowledged tombstone
   or something newer (`AckSound`, RFC 0001 INV). Closed membership is also assumed.
@@ -57,3 +62,59 @@ messages delivered after GC (`stale_message_within_period_rejected`,
 `no_resurrection`). One caveat remains: clock admission depends on local time, so
 equal received sets do not imply equal states until clocks catch up
 (`clock_admission_diverges`, `convergence_clock_caught_up`).
+
+## Proofs of the Rust code
+
+[Rattle](https://rattlefoundation.org) is a language that reads like Rust and proves that a
+function returns and meets its contract, for every input. `rattle/verify.sh` takes two files of the crate as
+cargo compiles them, adds the contracts, and proves them. CI runs it, so a change that breaks a
+contract fails there.
+
+| File | What is proved |
+| --- | --- |
+| `lww.rs` | `cmp` is the exact `(timestamp, node, seq)` order, and it is total. `beats` is true if nothing is held or the candidate is greater in that order, and only then. `stamp` is never below the clock, is above the held timestamp (unless that is `i64::MAX`), and is at most one above it or the clock itself. |
+| `ops/apply.rs` | `set` holds the entry and leaves other keys alone. It removes the index item of the entry that it replaces, adds the new one, and leaves the others, also where two keys share a `(node, seq)`. It raises `next_seq` past an own seq, and only for an own entry and only that far. `bump_ack` raises one ack to the maximum and never lowers it. For a seq of `u64::MAX`, which does not occur in normal operation, only the latter is stated. No other field changes. |
+
+To run it, put the [v0.1.0-preview.4 package](https://github.com/rattle-foundation/rattle/releases/tag/v0.1.0-preview.4)
+for Linux x86-64 on `PATH`. It also needs Python 3.11.
+
+```sh
+formal/rattle/verify.sh      # a few seconds
+formal/rattle/negatives.py   # 43 wrong edits, each has to be refused; a few minutes, not in CI
+```
+
+- `contracts/` has the contracts, one block for each function, and `specs/Lib.antt` the words they use.
+- `proofs/` has the proofs that Rattle doesn't find by itself. They name the steps of `set` and
+  `index_remove_for_key`, so a harmless rewrite of these can need a new proof.
+- `src/types.rt` and `src/ops.rt` repeat the types that the two files use.
+- `link.py` adds the contracts. It also checks that the repeated types have the fields and derives of
+  the real ones, that cargo compiles these files and no second `beats`, `stamp`, `compare_entries` or
+  `cmp` of `Metadata`, and that the number of calls of `beats`, `stamp`, `set` and
+  `index_remove_for_key` is as expected.
+
+### When it fails
+
+| Message | What to do |
+| --- | --- |
+| From `link.py`, one line | It says what differs. After a wanted change, correct the repeated type, the header in `contracts/` (also for a renamed parameter) or the number in `CALLS`. |
+| `has goals that its tactic doesn't prove`, at a line of `src/` | Each line that starts with `goal` names a clause that isn't shown for this function, or a place where it may panic or not end. Most likely the code is wrong. |
+| An error at a line of `proofs/Lib.antt` | The name above that line says the function and the clause. The code may be wrong, or it was only written in another way and the proof names a step that is gone. |
+
+For the last one, compare the clause in `contracts/` with what the code does now, and run `cargo test`. If
+the clause still holds, the proof is outdated: keep the old shape of the function, or adapt the proof.
+Don't merge with the job failing.
+
+An edit in `contracts/` or `specs/` changes what is promised, and wrong code passes if the promise is
+changed with it. Review it as a change of its own. A new field of `CoreState` also has to go into
+`SameAcks` and `SameButAcks` in `specs/Lib.antt`. Without this, nothing says that `set` and `bump_ack`
+leave it alone.
+
+What this doesn't cover:
+
+- **The callers.** `sync`, `merge_batch`, the ack rules R1 to R5, `compute_delta` and the WAL are not
+  proved here. `wavekv/tests/merge_rules.rs` and the other tests check how they use these functions, but
+  only for the cases that they try.
+- **The Lean theorems.** Nothing proves that the Lean models and these contracts say the same.
+  Convergence is a theorem about the models.
+- **Trusted:** Rattle with its checker and its model of Rust's standard library, and `link.py`. Rattle
+  runs some of its checks only on a whole program, and this is a library.

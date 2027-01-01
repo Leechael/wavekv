@@ -1,0 +1,17 @@
+//! `CoreState` of wavekv/src/ops.rs. link.py compares it.
+
+pub mod apply;
+
+use crate::types::{Entry, NodeId};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Drop)]
+pub struct CoreState {
+    data: BTreeMap<String, Entry>,
+    origin_index: BTreeSet<(NodeId, u64, String)>,
+    acks: HashMap<NodeId, u64>,
+    peer_acks: HashMap<NodeId, HashMap<NodeId, u64>>,
+    members: Vec<NodeId>,
+    next_seq: u64,
+    id: NodeId,
+}

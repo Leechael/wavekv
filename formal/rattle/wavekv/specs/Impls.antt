@@ -1,0 +1,15 @@
+use Rattle.core.specs.Traits.Cmp as cmp
+from Rattle.wavekv.types use types-Metadata as Metadata
+from std.Bool use Bool
+from std.Option use Option, some
+
+abbrev pub lww-impl-Ord-for-Metadata-cmp : Metadata → Metadata → cmp.Ordering
+lww-impl-Ord-for-Metadata-cmp x y =
+    cmp.and_then (cmp.int_cmp x.timestamp y.timestamp)
+      (cmp.and_then (cmp.nat_cmp x.node y.node) (cmp.nat_cmp x.seq y.seq))
+
+abbrev pub lww-impl-PartialOrd-for-Metadata-partial_cmp : Metadata → Metadata → Option cmp.Ordering
+lww-impl-PartialOrd-for-Metadata-partial_cmp x y = some (lww-impl-Ord-for-Metadata-cmp x y)
+
+abbrev pub types-impl-PartialEq-for-Metadata-eq : Metadata → Metadata → Bool
+types-impl-PartialEq-for-Metadata-eq x y = cmp.is_eq (lww-impl-Ord-for-Metadata-cmp x y)
