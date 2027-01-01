@@ -22,8 +22,8 @@ Rust code also handles that case, by never ending a page between them) and does 
 change between pages; `origin_index` agrees with `data` (the `debug_assert!` branch is
 unreachable).
 
-Modeling gap: `u32`/`u64` are `Nat`, so the `checked_add` overflow branches (cursor at
-`u64::MAX`, origin `u32::MAX`) are not modeled. `entry_weight(data[key])` is an
+Modeling gap: `u32`/`u64` are `Nat`, so the `checked_add` overflow branches (`start_after`
+or an ack at `u64::MAX`, origin `u32::MAX`) are not modeled. `entry_weight(data[key])` is an
 arbitrary function `weight` of the index key. Real deltas carry entries; the model
 returns their index keys.
 -/

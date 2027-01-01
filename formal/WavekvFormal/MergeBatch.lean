@@ -34,7 +34,8 @@ Modeling gap: `admit` also consults `check_capacity`, which depends on the store
 and on the staged batch; it is not entry-only, is not modeled, and is a further source
 of order dependence (a full replica refuses a new key that another accepts). The Rust
 `saturating_sub` in `check_clock` and `saturating_add` in `alloc_entry_meta` are plain
-`Int` arithmetic here. Durability (WAL
+`Int` arithmetic here. `put` and `delete` also fail when the node's seqs are used up; the
+model has only writes that succeed. Durability (WAL
 append) is omitted.
 -/
 
