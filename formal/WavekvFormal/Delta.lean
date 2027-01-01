@@ -4,7 +4,7 @@
 Models `wavekv/src/delta.rs`: `compute_delta`, `PageInfo`, `Delta`, and the resume
 loop that `sync.rs` drives with `start_after = Some(page.cursor)`.
 
-The scan runs over `origin_index: BTreeMap<(NodeId, u64), String>`, here a strictly
+The scan runs over `origin_index: BTreeSet<(NodeId, u64, String)>`, here a strictly
 sorted list of `(origin, seq)` keys. An index key stands for the entry `data[key]`.
 
 Proven:
@@ -17,7 +17,8 @@ Proven:
   yields exactly `owed idx acks` = the index keys with `seq > acks[origin]`, in index
   order; `paginate_nodup`: with no repetition.
 
-Assumptions: `idx` is strictly sorted (it is a `BTreeMap` key sequence) and does not
+Assumptions: `idx` is strictly sorted (no two held entries share an `(origin, seq)`; the
+Rust code also handles that case, by never ending a page between them) and does not
 change between pages; `origin_index` agrees with `data` (the `debug_assert!` branch is
 unreachable).
 

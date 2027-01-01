@@ -1,6 +1,7 @@
 use crate::types::{Entry, NodeId, PeerState};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 
 /// Atomic state operations - lowest level instructions that mutate CoreState
 ///
@@ -107,11 +108,15 @@ pub struct CoreState {
     /// KV storage using BTreeMap for prefix scanning support.
     data: BTreeMap<String, Entry>,
 
-    /// Secondary index `(origin, seq) -> key` over the live entries in `data`.
+    /// Secondary index `(origin, seq, key)` over the live entries in `data`.
+    ///
+    /// The key is part of the item because `(origin, seq)` need not be unique: an origin
+    /// that lost its store may have numbered writes afresh. Every held entry must have
+    /// its item, or no delta would ever carry it, not even the digest repair's.
     ///
     /// Derived state: maintained on every `Set`/`Clear` and rebuilt from `data` on
     /// load. Never persisted.
-    origin_index: BTreeMap<(NodeId, u64), String>,
+    origin_index: BTreeSet<(NodeId, u64, String)>,
 
     /// `acks[n]`: the largest seq of origin `n`'s writes this node provably covers.
     /// See the coverage invariant (INV) in RFC 0001 section 3.4.
@@ -144,7 +149,7 @@ impl CoreState {
 
         Self {
             data: BTreeMap::new(),
-            origin_index: BTreeMap::new(),
+            origin_index: BTreeSet::new(),
             acks: HashMap::new(),
             peer_acks: HashMap::new(),
             members,
@@ -167,14 +172,14 @@ impl CoreState {
         self.origin_index = self
             .data
             .iter()
-            .map(|(key, entry)| ((entry.meta.node, entry.meta.seq), key.clone()))
+            .map(|(key, entry)| (entry.meta.node, entry.meta.seq, key.clone()))
             .collect();
     }
 
     fn index_remove_for_key(&mut self, key: &str) {
         if let Some(existing) = self.data.get(key) {
             self.origin_index
-                .remove(&(existing.meta.node, existing.meta.seq));
+                .remove(&(existing.meta.node, existing.meta.seq, key.to_string()));
         }
     }
 
@@ -209,7 +214,7 @@ impl CoreState {
                 }
                 self.index_remove_for_key(&entry.key);
                 self.origin_index
-                    .insert((entry.meta.node, entry.meta.seq), entry.key.clone());
+                    .insert((entry.meta.node, entry.meta.seq, entry.key.clone()));
                 self.data.insert(entry.key.clone(), entry);
                 // Deliberately does NOT touch `acks`. Holding entry (n, s) does not
                 // mean covering (n, s): an unseen (n, s') with s' < s may still be
@@ -332,7 +337,7 @@ impl CoreState {
         &self.data
     }
 
-    pub fn origin_index(&self) -> &BTreeMap<(NodeId, u64), String> {
+    pub fn origin_index(&self) -> &BTreeSet<(NodeId, u64, String)> {
         &self.origin_index
     }
 
@@ -343,10 +348,15 @@ impl CoreState {
     /// Highest seq this node has ever authored, recovered from the live index.
     /// Replaces v1's scan over every log bucket plus the data map (RFC 3.7).
     pub fn max_own_seq(&self) -> u64 {
+        let start = Bound::Included((self.id, 0, String::new()));
+        let end = match self.id.checked_add(1) {
+            Some(next) => Bound::Excluded((next, 0, String::new())),
+            None => Bound::Unbounded,
+        };
         self.origin_index
-            .range((self.id, 0)..=(self.id, u64::MAX))
+            .range((start, end))
             .next_back()
-            .map(|((_, seq), _)| *seq)
+            .map(|(_, seq, _)| *seq)
             .unwrap_or(0)
     }
 }
@@ -410,7 +420,7 @@ impl<'de> Deserialize<'de> for CoreState {
 
         let mut state = Self {
             data: repr.data,
-            origin_index: BTreeMap::new(),
+            origin_index: BTreeSet::new(),
             acks,
             peer_acks: HashMap::new(),
             members,
