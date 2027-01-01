@@ -16,8 +16,9 @@ use std::collections::{BTreeMap, HashMap};
 pub struct PageInfo {
     /// Inclusive cursor: the last `(origin, seq)` carried by this page.
     pub cursor: (NodeId, u64),
-    /// True on the final page. Per rule R2, a receiver may adopt the envelope's acks
-    /// only from an unpaged envelope or from the final page.
+    /// True on the final page. Per rule R2, a receiver may adopt acks only from an
+    /// unpaged envelope or once the final page is merged, and then the lowest that
+    /// any page of the round reported.
     pub last: bool,
 }
 

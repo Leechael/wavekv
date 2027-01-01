@@ -31,6 +31,11 @@ These are explicit hypotheses of the theorems that use them, never axioms:
   (`Coherent`, `BatchCoherent`).
 - **Ack soundness:** a peer's reported ack means it holds the acknowledged tombstone
   or something newer (`AckSound`, RFC 0001 INV). Closed membership is also assumed.
+  The code doesn't keep this in one case: if a tombstone is overwritten on the
+  responder during a paged round, the requester can acknowledge it and hold neither
+  the tombstone nor the newer write until that write arrives. If the responder is
+  lost for good before anyone else has the newer write, the tombstone can be
+  collected and the deleted key returns.
 - **Delivery bound:** a message is delivered or dropped before its receiver's second
   GC call after it was sent. This is what two-phase GC relies on; a message delayed
   past two calls still resurrects the key (`delayed_message_resurrects`).

@@ -807,6 +807,10 @@ impl NodeState {
     /// followed by a clean final page adopts the peer's whole ack map, claiming coverage
     /// of the entry that was refused. Unpaged, that refusal correctly parks the acks and
     /// the entry comes back next round.
+    ///
+    /// `env.acks` must be the lowest acks that any page of the round has reported so far, 0
+    /// for a node that one of them left out. The caller puts them in place of the page's
+    /// own, which can claim a write that was merged since the first page and is in no page.
     pub fn apply_envelope_in_round(
         &mut self,
         env: SyncEnvelope,

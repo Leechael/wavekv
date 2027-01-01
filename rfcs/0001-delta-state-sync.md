@@ -190,8 +190,9 @@ struct StateDigest {
 struct PageInfo {
     /// Exclusive resume cursor: the last (origin, seq) included in this page.
     cursor: (NodeId, u64),
-    /// True on the final page. `acks` in the envelope MUST only be adopted
-    /// from an unpaged envelope or from the final page (rule R2).
+    /// True on the final page. Acks MUST only be adopted from an unpaged
+    /// envelope or once the final page is merged, and then the lowest
+    /// per node that any page of the round reported (rule R2).
     last: bool,
 }
 ```
@@ -270,7 +271,16 @@ INV is maintained if and only if implementations obey four rules:
   with the final page; alternatively, pages are ordered by `(origin, seq)` and
   each page may advance acks up to the per-origin upper bound that the
   contiguously-received pages fully cover. This RFC specifies the simpler
-  final-page rule.
+  final-page rule. The acks adopted are, per node, the lowest that any page reported: each
+  page is cut from the responder's state at that moment, so a write merged between
+  two pages at a position before the cursor is in no page, yet the last page's acks
+  may claim it. The first page's acks don't, and a later page reports less if the
+  responder lost its store in between. An entry overwritten during the round may be
+  missed as well. The write that replaced it is above the adopted acks, so it is
+  still owed, but until it arrives the requester covers the old write and holds
+  neither. If the old write was a delete and the responder is lost for good before
+  anyone else has the newer write, GC can collect the delete and an older value on
+  the requester returns.
 - **R3 — Opportunistic entries never move acks.** Any channel that delivers
   entries without the complete-delta guarantee (e.g. event-driven push,
   Section 3.9) merges data only. Ack adoption is exclusive to full sync rounds.
@@ -365,7 +375,7 @@ wire change thanks to the `Option<StateDigest>` field.
 A new node (empty ack map) receives `delta(data, {})` — the entire live state,
 tombstones included. To bound message sizes, a responder paginates deltas
 larger than `max_delta_entries` / `max_delta_bytes` by `(origin, seq)` order
-with a resume cursor (`PageInfo`). Per R2, the requester adopts acks only from
+with a resume cursor (`PageInfo`). Per R2, the requester adopts acks only after
 the final page. An interrupted pagination is harmless but not free: nothing was
 adopted, and the merged prefix is idempotent, so correctness holds — but because
 R2 blocks adoption, the requester's filter is unchanged and the next round
