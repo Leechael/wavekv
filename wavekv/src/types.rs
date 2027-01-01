@@ -1,8 +1,10 @@
-use std::{cmp::Ordering, collections::VecDeque};
+use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
 use serde_human_bytes as serde_bytes;
+
+pub use crate::lww::compare_entries;
 // LWW mode: no per-key vector clocks
 
 pub type NodeId = u32;
@@ -127,27 +129,4 @@ impl Metadata {
             timestamp,
         }
     }
-}
-
-impl PartialOrd for Metadata {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Metadata {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match self.timestamp.cmp(&other.timestamp) {
-            Ordering::Equal => match self.node.cmp(&other.node) {
-                Ordering::Equal => self.seq.cmp(&other.seq),
-                node_ord => node_ord,
-            },
-            timestamp_ord => timestamp_ord,
-        }
-    }
-}
-
-/// Compare two entries using LWW (Last Write Wins) rules
-pub fn compare_entries(entry1: &Entry, entry2: &Entry) -> Ordering {
-    entry1.meta.cmp(&entry2.meta)
 }

@@ -1,9 +1,10 @@
 use crate::admission::{Admission, NodeConfig};
 use crate::delta::compute_delta;
 use crate::digest::StateDigest;
+use crate::lww::{beats, stamp};
 use crate::ops::{CoreState, StateOp};
 use crate::sync::{SyncEnvelope, SyncMessage, SyncResponse};
-use crate::types::{compare_entries, Entry, Metadata, NodeId};
+use crate::types::{Entry, Metadata, NodeId};
 use crate::wal::WriteAheadLog;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
@@ -168,17 +169,6 @@ struct SnapshotFile {
     version: u32,
     node_id: NodeId,
     core: CoreState,
-}
-
-/// Whether `candidate` should replace what is currently held for its key.
-///
-/// The one place the LWW rule is spelled out, so a batch and a single merge
-/// cannot drift apart on it.
-fn beats(current: Option<&Entry>, candidate: &Entry) -> bool {
-    match current {
-        Some(current) => compare_entries(current, candidate) == std::cmp::Ordering::Less,
-        None => true,
-    }
 }
 
 /// The winners a merge round has decided so far, plus what they will cost the
@@ -942,11 +932,7 @@ impl NodeState {
     fn alloc_entry_meta(&mut self, key: &str) -> Metadata {
         let seq = self.core.next_seq();
         self.core.execute(StateOp::IncrementSeq);
-        let now = Utc::now().timestamp_millis();
-        let timestamp = match self.core.data().get(key) {
-            Some(existing) => now.max(existing.meta.timestamp.saturating_add(1)),
-            None => now,
-        };
+        let timestamp = stamp(Utc::now().timestamp_millis(), self.core.data().get(key));
         Metadata::new(self.id, seq, timestamp)
     }
 
