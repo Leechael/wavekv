@@ -80,7 +80,8 @@ pub struct SyncEnvelope {
     #[serde(default)]
     pub resume_from: Option<(NodeId, u64)>,
     /// Ask the peer to forget its cached view of our coverage and resend in full.
-    /// Set when repeated digest mismatches indicate silent divergence.
+    /// Set when repeated digest mismatches indicate silent divergence, on the request for
+    /// every page of that round.
     #[serde(default)]
     pub reset_acks: bool,
     /// Rule R3: this envelope was delivered opportunistically and carries no
@@ -632,6 +633,9 @@ impl<Net: ExchangeInterface + Clone> SyncManager<Net> {
                 let state = self.store.read();
                 state.prepare_sync(peer, self.app.uuid())
             };
+            // The responder keeps no state between pages and applies the flag to one
+            // request only. Without it this page is filtered by the distrusted acks.
+            request.reset_acks = reset_armed;
             request.resume_from = Some(cursor);
             request.acks = request_acks.clone();
             let Some(response) =
