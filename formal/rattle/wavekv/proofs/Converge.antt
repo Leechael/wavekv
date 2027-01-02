@@ -8,16 +8,16 @@ from Rattle.wavekv.specs use Has, InPlay, IsCoherent, SameEntries, State, after,
 from Rattle.wavekv.crate.proofs.Batch use same_itself, same_text
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
-not_itself : (x : Metadata) → is_older x x ≡ false
+pub not_itself : (x : Metadata) → is_older x x ≡ false
 not_itself x = grind
 
-not_both : (x y : Metadata) → is_older x y ≡ true → is_older y x ≡ false
+pub not_both : (x y : Metadata) → is_older x y ≡ true → is_older y x ≡ false
 not_both x y older = grind only (older)
 
-not_older : (x y z : Metadata) → is_older x y ≡ false → is_older y z ≡ false → is_older x z ≡ false
+pub not_older : (x y z : Metadata) → is_older x y ≡ false → is_older y z ≡ false → is_older x z ≡ false
 not_older x y z first second = grind only (first, second)
 
-same_rank : (x y : Metadata) → is_older x y ≡ false → is_older y x ≡ false → x ≡ y
+pub same_rank : (x y : Metadata) → is_older x y ≡ false → is_older y x ≡ false → x ≡ y
 same_rank x y first second = grind only (first, second)
 
 -- No entry in play is greater than `best`, and `best` is one of them.

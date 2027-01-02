@@ -1,0 +1,33 @@
+//! `Sink` of wavekv/src/digest.rs, which link.py compares, and what the encoding is for.
+
+mod encoding;
+
+use crate::types::Entry;
+use std::collections::BTreeMap;
+
+trait Sink {
+    ghost taken: { Self → List ℕ };
+
+    fn take(&mut self, bytes: &[u8])
+        ensures { taken self.new ≡ taken self.old ++ bytes.now };
+}
+
+impl Sink for Vec<u8> {
+    ghost taken = { λ it. it };
+
+    fn take(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes)
+    }
+}
+
+/// Two states have the same bytes if and only if they are the same.
+pub fn same_bytes(a: &BTreeMap<String, Entry>, b: &BTreeMap<String, Entry>) -> bool
+    requires fits { specs.Fits a.now × specs.Fits b.now }
+    ensures same { (result ≡ true) ↔ (a.now ≡ b.now) }
+{
+    let mut one = Vec::new();
+    let mut other = Vec::new();
+    encoding::encode(a, &mut one);
+    encoding::encode(b, &mut other);
+    one == other
+}

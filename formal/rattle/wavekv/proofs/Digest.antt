@@ -1,0 +1,123 @@
+-- Lemmas for digest/encoding.rs: the bytes of a state can be read back in only one way. They are the ones of
+-- Digest.lean, `encItem_prefix` and `encode_inj`.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌%◌, ◌/◌, suc, zero
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleGenerated.Prelude use ◌≡◌, Option, None, Some, List, Bool, true, [], ◌∷◌, ◌++◌, ⊤, length
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.Int use Fits as InRange, unsigned
+from Rattle.wavekv.types use types-Entry as Entry
+from Rattle.wavekv.specs use Data, Fits, FitsOne, HasLengths, IsShort, encoded, item_bytes, value_bytes
+from native.Nat use pow-suc
+from std.Path use ap, refl, sym, ◌∙◌
+
+pub append_assoc : (a b c : List ℕ) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+append_assoc [] b c = refl
+append_assoc (x ∷ a) b c = ap (λ rest. x ∷ rest) (append_assoc a b c)
+
+pub has_lengths : (entries : Data) → Fits entries → HasLengths entries
+has_lengths [] _ = tt
+has_lengths (item ∷ rest) fits = (fits.0.0, has_lengths rest fits.1)
+
+cut : (x y r s : List ℕ) → length x ≡ length y → x ++ r ≡ y ++ s → (x ≡ y) × (r ≡ s)
+cut [] [] r s _ same = (refl, same)
+cut [] (_ ∷ _) r s long _ = absurd (grind only (long))
+cut (_ ∷ _) [] r s long _ = absurd (grind only (long))
+cut (a ∷ x) (b ∷ y) r s long same =
+    let more = cut x y r s (grind only (long)) (grind only (same)) in
+    (grind only (more.0, same), more.1)
+
+number : (count n m : ℕ) (r s : List ℕ) → n < 256 ^ count → m < 256 ^ count
+    → little_endian count n ++ r ≡ little_endian count m ++ s → (n ≡ m) × (r ≡ s)
+number zero n m r s fits fits' same = (omega only (fits, fits'), same)
+number (suc count) n m r s fits fits' same =
+    let power = pow-suc 256 count in
+    let low : n % 256 ≡ m % 256 = grind only (same) in
+    let more = number count (n / 256) (m / 256) r s (omega only (fits, power)) (omega only (fits', power)) (grind only (same)) in
+    (omega only (low, more.0), more.1)
+
+text : (x y r s : List ℕ) → length x < 2 ^ 32 → length y < 2 ^ 32
+    → little_endian 4 (length x) ++ (x ++ r) ≡ little_endian 4 (length y) ++ (y ++ s) → (x ≡ y) × (r ≡ s)
+text x y r s short short' same =
+    let long = number 4 (length x) (length y) (x ++ r) (y ++ s) short short' same in
+    cut x y r s long.0 long.1
+
+signed_once : (a b : ℤ) → InRange 64 a → InRange 64 b → unsigned 64 a ≡ unsigned 64 b → a ≡ b
+signed_once (pos a) (pos b) fits fits' same = ap pos (omega (same, fits.1.by_parts, fits'.1.by_parts))
+signed_once (pos a) (negsuc b) fits fits' same = absurd (omega (same, fits.1.by_parts, fits'.0.by_parts))
+signed_once (negsuc a) (pos b) fits fits' same = absurd (omega (same, fits.0.by_parts, fits'.1.by_parts))
+signed_once (negsuc a) (negsuc b) fits fits' same = ap negsuc (omega (same, fits.0.by_parts, fits'.0.by_parts))
+
+below_all : (a : ℤ) → unsigned 64 a < 2 ^ 64
+below_all (pos a) = omega
+below_all (negsuc a) = omega
+
+-- The bytes of an item and what comes after it, nested to the right.
+abbrev pub value_then : Option (List ℕ) → List ℕ → List ℕ
+value_then None r = 0 ∷ r
+value_then (Some value) r = 1 ∷ (little_endian 4 (length value) ++ (value ++ r))
+
+abbrev pub item_then : List ℕ × Entry → List ℕ → List ℕ
+item_then it r =
+    little_endian 4 (length it.0) ++ (it.0 ++ (little_endian 4 it.1.meta.node ++ (little_endian 8 it.1.meta.seq
+      ++ (little_endian 8 (unsigned 64 it.1.meta.timestamp) ++ value_then it.1.value r))))
+
+value_is : (value : Option (List ℕ)) (r : List ℕ) → value_bytes value ++ r ≡ value_then value r
+value_is None r = refl
+value_is (Some value) r = refl
+
+pub item_is : (it : List ℕ × Entry) (r : List ℕ) → item_bytes it ++ r ≡ item_then it r
+item_is it r =
+    ap (λ more. little_endian 4 (length it.0) ++ more)
+      (append_assoc it.0 _ r
+        ∙ ap (λ more. it.0 ++ (little_endian 4 it.1.meta.node ++ (little_endian 8 it.1.meta.seq
+            ++ (little_endian 8 (unsigned 64 it.1.meta.timestamp) ++ more)))) (value_is it.1.value r))
+
+value_once : (v w : Option (List ℕ)) (r s : List ℕ) → IsShort v → IsShort w → value_then v r ≡ value_then w s → (v ≡ w) × (r ≡ s)
+value_once None None r s _ _ same = (refl, grind only (same))
+value_once None (Some _) r s _ _ same = absurd (grind only (same))
+value_once (Some _) None r s _ _ same = absurd (grind only (same))
+value_once (Some v) (Some w) r s short short' same =
+    let is = text v w r s short short' (grind only (same)) in
+    (ap Some is.0, is.1)
+
+abbrev FitsBoth : List ℕ × Entry → Type 0
+FitsBoth it = (length it.0 < 2 ^ 32 × IsShort it.1.value) × FitsOne it
+
+item_once : (x y : List ℕ × Entry) (r s : List ℕ) → FitsBoth x → FitsBoth y → item_then x r ≡ item_then y s → (x ≡ y) × (r ≡ s)
+item_once x y r s fits fits' same =
+    let key = text x.0 y.0 _ _ fits.0.0 fits'.0.0 same in
+    let node = number 4 x.1.meta.node y.1.meta.node _ _ fits.1.1 fits'.1.1 key.1 in
+    let seq = number 8 x.1.meta.seq y.1.meta.seq _ _ fits.1.2 fits'.1.2 node.1 in
+    let time = number 8 (unsigned 64 x.1.meta.timestamp) (unsigned 64 y.1.meta.timestamp) _ _ (below_all x.1.meta.timestamp) (below_all y.1.meta.timestamp) seq.1 in
+    let value = value_once x.1.value y.1.value r s fits.0.1 fits'.0.1 time.1 in
+    let is_time = signed_once x.1.meta.timestamp y.1.meta.timestamp fits.1.3 fits'.1.3 time.0 in
+    (grind only (key.0, node.0, seq.0, is_time, value.0, fits.1.0, fits'.1.0), value.1)
+
+pub encoded_once : (a b : Data) → Fits a → Fits b → encoded a ≡ encoded b → a ≡ b
+encoded_once [] [] _ _ _ = refl
+encoded_once [] (y ∷ b) _ _ same = absurd (grind only (same ∙ item_is y (encoded b)))
+encoded_once (x ∷ a) [] _ _ same = absurd (grind only (sym same ∙ item_is x (encoded a)))
+encoded_once (x ∷ a) (y ∷ b) fits fits' same =
+    let is = item_once x y (encoded a) (encoded b) fits.0 fits'.0 (sym (item_is x (encoded a)) ∙ same ∙ item_is y (encoded b)) in
+    λ i. is.0 i ∷ encoded_once a b fits.1 fits'.1 is.1 i
+
+pub one_more : (now before bytes r : List ℕ) → now ≡ before ++ bytes → now ++ r ≡ before ++ (bytes ++ r)
+one_more now before bytes r is = ap (λ it. it ++ r) is ∙ append_assoc before bytes r
+
+pub eq_if_same : (eq : ℕ → ℕ → Bool) (x y : List ℕ) → x ≡ y → ((a : ℕ) → eq a a ≡ true) → list_eq eq x y ≡ true
+eq_if_same eq x y same each = ap (λ it. list_eq eq x it) (sym same) ∙ list_eq_itself eq x each
+
+-- Five in a row.
+pub gathered : (t a b c d e u v w x y r : List ℕ)
+    → u ≡ t ++ a → v ≡ u ++ b → w ≡ v ++ c → x ≡ w ++ d → y ≡ x ++ e
+    → y ++ r ≡ t ++ (a ++ (b ++ (c ++ (d ++ (e ++ r)))))
+gathered t a b c d e u v w x y r one two three four five =
+    one_more y x e r five ∙ one_more x w d (e ++ r) four ∙ one_more w v c (d ++ (e ++ r)) three
+      ∙ one_more v u b (c ++ (d ++ (e ++ r))) two ∙ one_more u t a (b ++ (c ++ (d ++ (e ++ r)))) one
+
+pub nothing_more : (x : List ℕ) → x ++ [] ≡ x
+nothing_more [] = refl
+nothing_more (a ∷ x) = ap (λ rest. a ∷ rest) (nothing_more x)

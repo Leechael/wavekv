@@ -1,0 +1,194 @@
+-- Lemmas for ops/gc.rs: what its loops gather from the entries, one by one, is what the map holds.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleGenerated.Prelude use ◌≡◌, ◌≢◌, Option, None, Some, List, Bool, true, false, cond, [], ◌∷◌, ◌++◌, ◌&&◌, ◌||◌, eqb, inl,
+  inr, length, ◌⊎◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use less_of_at_most, text_total
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq, list_cmp, nat_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, Each, lookup
+from Rattle.wavekv.types use types-Entry as Entry, types-Metadata as Metadata, ops-CoreState as CoreState
+from Rattle.wavekv.specs use
+    AreDistinct, Data, IsUnmarked, Marks, MayGo, State, all_cover, after, covered_entry, if_covered, held, is_deleted, is_due, is_empty,
+      is_listed, is_named, is_older, is_same, joined, may_go, mark, merged, merged_all, reported, same_key, wins
+from Rattle.wavekv.crate.proofs.Batch use same_itself, same_swapped, same_text
+from Rattle.wavekv.crate.proofs.Converge use as_one_batch, not_both, not_itself, not_older, same_rank
+from std.Path use ap, refl, sym, subst, ◌∙◌
+
+abbrev pub or_mark : Option Metadata → Option Metadata → Option Metadata
+or_mark None b = b
+or_mark (Some a) _ = Some a
+
+-- The marks that these entries give.
+abbrev pub marks_in : CoreState → List ℕ → Data → List ℕ → Option Metadata
+marks_in _ _ [] _ = None
+marks_in state peers (item ∷ rest) key =
+    or_mark (marks_in state peers rest key) (cond (same_key key item.0) (if_covered state peers item.1) None)
+
+-- Whether one of them has the key and goes.
+abbrev pub due_in : CoreState → List ℕ → Marks → Data → List ℕ → Bool
+due_in _ _ _ [] _ = false
+due_in state peers marks (item ∷ rest) key =
+    (same_key key item.0 && may_go peers marks item.0 (if_covered state peers item.1)) || due_in state peers marks rest key
+
+pub named_pushed : (key new : List ℕ) (names : List (List ℕ)) → is_named key (names ++ [ new ]) ≡ (is_named key names || same_key key new)
+named_pushed key new [] = grind
+named_pushed key new (first ∷ rest) = grind only (named_pushed key new rest)
+
+pub listed_pushed : (id new : ℕ) (ids : List ℕ) → is_listed id (ids ++ [ new ]) ≡ (is_listed id ids || is_listed id [ new ])
+listed_pushed id new [] = refl
+listed_pushed id new (first ∷ rest) = grind only (listed_pushed id new rest)
+
+abbrev order : List ℕ → List ℕ → Ordering
+order = list_cmp nat_cmp
+
+mod _ (state : CoreState) (peers : List ℕ) (marks : Marks) (key first : List ℕ) (at_most : order key first ≢ Greater) where
+  none_above : (rest : Data) → Each (λ it. order first it.0 ≡ Less) rest → marks_in state peers rest key ≡ None
+  none_above [] _ = refl
+  none_above (item ∷ rest) above =
+      grind only (less_of_at_most text_total key first item.0 at_most above.0, none_above rest above.1)
+
+  none_due_above : (rest : Data) → Each (λ it. order first it.0 ≡ Less) rest → due_in state peers marks rest key ≡ false
+  none_due_above [] _ = refl
+  none_due_above (item ∷ rest) above =
+      grind only (less_of_at_most text_total key first item.0 at_most above.0, none_due_above rest above.1)
+
+-- A sorted list has a key once, so what the loops gather is what the map holds for it.
+mod _ (state : CoreState) (peers : List ℕ) (marks : Marks) (key : List ℕ) where
+  pub marks_held : (entries : Data) → Ascends order entries → marks_in state peers entries key ≡ covered_entry state peers (lookup (order key) entries)
+  marks_held [] _ = refl
+  marks_held (item ∷ rest) (above, ascends) = by_place (marks_held rest ascends) (order key item.0) refl where
+    by_place : marks_in state peers rest key ≡ covered_entry state peers (lookup (order key) rest) → (place : Ordering)
+      → order key item.0 ≡ place
+        → marks_in state peers (item ∷ rest) key ≡ covered_entry state peers (lookup (order key) (item ∷ rest))
+    by_place _ Less is = grind only (is, none_above state peers marks key item.0 grind rest above)
+    by_place _ Equal is = grind only (is, none_above state peers marks key item.0 grind rest above)
+    by_place more Greater is = grind only (is, more)
+
+  pub due_held : (entries : Data) → Ascends order entries → due_in state peers marks entries key ≡ may_go peers marks key (covered_entry state peers (lookup (order key) entries))
+  due_held [] _ = refl
+  due_held (item ∷ rest) (above, ascends) = by_place (due_held rest ascends) (order key item.0) refl where
+    by_place : due_in state peers marks rest key ≡ may_go peers marks key (covered_entry state peers (lookup (order key) rest))
+      → (place : Ordering) → order key item.0 ≡ place
+        → due_in state peers marks (item ∷ rest) key ≡ may_go peers marks key (covered_entry state peers (lookup (order key) (item ∷ rest)))
+    by_place _ Less is = grind only (is, none_due_above state peers marks key item.0 grind rest above)
+    by_place _ Equal is = grind only (is, none_due_above state peers marks key item.0 grind rest above, same_text key item.0)
+    by_place more Greater is = grind only (is, more)
+
+-- ---- What `is_due` means
+
+pub each_covers : (state : CoreState) (peers : List ℕ) (origin seq peer : ℕ) → all_cover state peers origin seq ≡ true
+  → is_listed peer peers ≡ true
+    → (ack : ℕ) × (reported state peer origin ≡ Some ack) × (seq ≤ ack)
+each_covers state [] origin seq peer _ never = grind only (never)
+each_covers state (first ∷ rest) origin seq peer all listed =
+    by_case (reported state first origin) refl (each_covers state rest origin seq peer) where
+  by_case : (found : Option ℕ) → reported state first origin ≡ found
+      → (all_cover state rest origin seq ≡ true → is_listed peer rest ≡ true
+        → (ack : ℕ) × (reported state peer origin ≡ Some ack) × (seq ≤ ack))
+      → (ack : ℕ) × (reported state peer origin ≡ Some ack) × (seq ≤ ack)
+  by_case None is _ = absurd (grind only (is, all))
+  by_case (Some ack) is more = by_peer (eqb peer first) refl where
+    by_peer : (b : Bool) → eqb peer first ≡ b → (ack : ℕ) × (reported state peer origin ≡ Some ack) × (seq ≤ ack)
+    by_peer true same = (ack, grind only (same, is), grind only (is, all))
+    by_peer false other = more (grind only (is, all)) (grind only (other, listed))
+
+pub is_marked : (held : Option Metadata) (meta : Metadata) → is_same held meta ≡ true → held ≡ Some meta
+is_marked None _ never = grind only (never)
+is_marked (Some x) y same = ap Some (same_rank x y (grind only (same)) (grind only (same)))
+
+-- ---- A merge never makes a key older
+
+abbrev pub Reaches : Option Entry → Metadata → Type 0
+Reaches held meta = (entry : Entry) × (held ≡ Some entry) × (is_older entry.meta meta ≡ false)
+
+merged_reaches : (es : List Entry) (before : State) (key : List ℕ) (x : Entry) → before key ≡ Some x
+  → Reaches (merged before es key) x.meta
+merged_reaches [] before key x is = (x, is, not_itself x.meta)
+merged_reaches (e ∷ es) before key x is = by_case (merged_reaches es (after before e) key) (same_key key e.key && wins (before e.key) e) refl where
+  by_case : ((y : Entry) → after before e key ≡ Some y → Reaches (merged (after before e) es key) y.meta)
+      → (b : Bool) → same_key key e.key && wins (before e.key) e ≡ b → Reaches (merged before (e ∷ es) key) x.meta
+  by_case more true so =
+      let same = same_text key e.key (grind only (so)) in
+      let newer : is_older x.meta e.meta ≡ true = grind only (so, is, same) in
+      let found = more e (grind only (so)) in
+      (found.0, found.1, not_older (found.0).meta e.meta x.meta found.2 (not_both x.meta e.meta newer))
+  by_case more false not_so = more x (grind only (not_so, is))
+
+pub all_reach : (batches : List (List Entry)) (before : State) (key : List ℕ) (x : Entry) → before key ≡ Some x
+  → Reaches (merged_all before batches key) x.meta
+all_reach batches before key x is =
+    subst (λ (state : State). Reaches (state key) x.meta) (sym (as_one_batch before batches)) (merged_reaches (joined batches) before key x is)
+
+pub older_still : (x y z : Metadata) → is_older x y ≡ true → is_older z y ≡ false → is_older x z ≡ true
+older_still x y z older not_it = grind only (older, not_it)
+
+pub or_mark_thrice : (a b c : Option Metadata) → or_mark (or_mark a b) c ≡ or_mark a (or_mark b c)
+or_mark_thrice None b c = refl
+or_mark_thrice (Some a) b c = refl
+
+pub empty_is : (peers : List ℕ) → is_empty peers ≡ eqb (length peers) 0
+empty_is [] = refl
+empty_is (_ ∷ _) = grind
+
+pub goes : (state : CoreState) (peers : List ℕ) (marks : Marks) (key : List ℕ) (entry : Entry)
+    → held state key ≡ Some entry → is_due state peers marks key ≡ true → MayGo state peers marks key entry
+goes state peers marks key entry is due = (grind only (deleted, covered_by), by_peers peers refl) where
+  covered_by : is_deleted entry && all_cover state peers entry.meta.node entry.meta.seq ≡ true
+  covered_by = grind only (is, due)
+  deleted : is_deleted entry ≡ true
+  deleted = grind only (covered_by)
+  by_peers : (ps : List ℕ) → peers ≡ ps
+      → (peers ≡ []) ⊎ ((mark marks key ≡ Some entry.meta)
+        × ((peer : ℕ) → is_listed peer peers ≡ true → (ack : ℕ) × (reported state peer entry.meta.node ≡ Some ack) × (entry.meta.seq ≤ ack)))
+  by_peers [] none = inl none
+  by_peers (_ ∷ _) some_peer = inr
+      (is_marked (mark marks key) entry.meta (grind only (is, due, some_peer, covered_by)),
+        λ peer. each_covers state peers entry.meta.node entry.meta.seq peer (grind only (covered_by)))
+
+-- What is marked under the key is older, so the call doesn't take it.
+pub stays : (state : CoreState) (peers : List ℕ) (marks : Marks) (key : List ℕ) (entry newer : Entry)
+    → is_empty peers ≡ false → held state key ≡ Some entry → is_older entry.meta newer.meta ≡ false
+    → IsUnmarked (mark marks key) newer → is_due state peers marks key ≡ false
+stays state peers marks key entry newer some_peer is reaches unmarked = by_mark (mark marks key) refl unmarked where
+  by_mark : (found : Option Metadata) → mark marks key ≡ found → IsUnmarked found newer → is_due state peers marks key ≡ false
+  by_mark None none _ = grind only (none, is, some_peer)
+  by_mark (Some meta) some_mark older =
+      grind only (some_mark, is, some_peer, older_still meta newer.meta entry.meta older reaches)
+
+-- ---- A key is named once, since the map has it once
+
+abbrev pub has_key : List ℕ → Data → Bool
+has_key _ [] = false
+has_key key (item ∷ rest) = same_key key item.0 || has_key key rest
+
+-- The keys named so far are distinct, and the entries that are left have other keys.
+abbrev pub IsOnce : List (List ℕ) → Data → Type 0
+IsOnce names left = AreDistinct names × ((key : List ℕ) → is_named key names ≡ true → has_key key left ≡ false) × Ascends order left
+
+distinct_pushed : (new : List ℕ) (names : List (List ℕ)) → AreDistinct names → is_named new names ≡ false → AreDistinct (names ++ [ new ])
+distinct_pushed new [] _ _ = (refl, tt)
+distinct_pushed new (first ∷ rest) distinct is_new =
+    (grind only (distinct.0, is_new, named_pushed first new rest, same_swapped first new),
+      distinct_pushed new rest distinct.1 (grind only (is_new)))
+
+no_key_above : (first : List ℕ) (rest : Data) → Each (λ it. order first it.0 ≡ Less) rest → has_key first rest ≡ false
+no_key_above first [] _ = refl
+no_key_above first (item ∷ rest) above = grind only (above.0, no_key_above first rest above.1)
+
+pub once_skipped : (names : List (List ℕ)) (item : List ℕ × Entry) (rest : Data) → IsOnce names (item ∷ rest) → IsOnce names rest
+once_skipped names item rest (distinct, apart, ascends) =
+    (distinct, (λ key named. grind only (apart key named)), ascends.1)
+
+pub once_named : (names : List (List ℕ)) (item : List ℕ × Entry) (rest : Data) → IsOnce names (item ∷ rest) → IsOnce (names ++ [ item.0 ]) rest
+once_named names item rest (distinct, apart, ascends) =
+    (distinct_pushed item.0 names distinct is_new, others, ascends.1) where
+  by_case : (b : Bool) → is_named item.0 names ≡ b → is_named item.0 names ≡ false
+  by_case false is = is
+  by_case true is = absurd (grind only (apart item.0 is, same_itself item.0))
+  is_new : is_named item.0 names ≡ false
+  is_new = by_case (is_named item.0 names) refl
+  others : (key : List ℕ) → is_named key (names ++ [ item.0 ]) ≡ true → has_key key rest ≡ false
+  others key named = by_same (same_key key item.0) refl where
+    by_same : (b : Bool) → same_key key item.0 ≡ b → has_key key rest ≡ false
+    by_same true same = ap (λ it. has_key it rest) (same_text key item.0 same) ∙ no_key_above item.0 rest ascends.0
+    by_same false apart_from = grind only (apart key (grind only (named, apart_from, named_pushed key item.0 names)))

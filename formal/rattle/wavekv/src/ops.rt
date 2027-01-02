@@ -1,9 +1,12 @@
 //! `CoreState` of wavekv/src/ops.rs. link.py compares it.
 
 pub mod apply;
+pub mod gc;
 
-use crate::types::{Entry, NodeId};
+use crate::types::{Entry, Metadata, NodeId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+pub type Marks = HashMap<String, Metadata>;
 
 #[derive(Drop)]
 pub struct CoreState {
@@ -29,5 +32,13 @@ impl CoreState {
         ensures indexed { specs.paging.IsIndexed self.old.data self.old.origin_index → specs.paging.IsIndexed self.new.data self.new.origin_index }
     {
         self.set(entry)
+    }
+
+    /// `execute` of a `StateOp::Clear`
+    pub fn execute_clear(&mut self, key: &str)
+        ensures clears { (other : List ℕ) → specs.held self.new other ≡ cond (specs.same_key other key.now) None (specs.held self.old other) }
+        ensures rest { specs.SameCounters self.old self.new }
+    {
+        self.clear(key)
     }
 }

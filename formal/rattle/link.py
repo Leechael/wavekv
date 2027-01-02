@@ -16,15 +16,18 @@ PROOF = HERE / "wavekv"
 # Each linked file, the line that includes it, and its contracts
 LINKED = {
     "delta/scan": ("delta.rs", "mod scan;", "delta_scan.contracts"),
+    "digest/encoding": ("digest.rs", "mod encoding;", "digest_encoding.contracts"),
     "lww": ("lib.rs", "mod lww;", "lww.contracts"),
     "node/winners": ("node.rs", "mod winners;", "node_winners.contracts"),
     "ops/apply": ("ops.rs", "mod apply;", "ops_apply.contracts"),
+    "ops/gc": ("ops.rs", "mod gc;", "ops_gc.contracts"),
 }
 TYPES = {
     "delta": ["struct PageInfo", "struct Delta"],
     "types": ["type NodeId", "struct Metadata", "struct Entry"],
     "node": ["struct Winners", "struct Change"],
-    "ops": ["struct CoreState"],
+    "ops": ["struct CoreState", "type Marks"],
+    "digest": ["trait Sink"],
 }
 # How often the other files call a linked function. Code that stops calling one is no longer covered by its proof.
 # After a wanted change, correct the number.
@@ -36,7 +39,10 @@ CALLS = {
     "offer(": 1,
     "into_entries(": 1,
     "self.set(": 1,
-    "index_remove_for_key(": 1,
+    "self.clear(": 1,
+    "core.others(": 1,
+    "core.due(": 1,
+    "encoding::encode(": 1,
 }
 # A second function of these names could be called instead. Of the methods, rustc refuses a second one.
 FREE = ["beats", "stamp", "compare_entries", "compute_delta", "entry_weight"]
@@ -52,12 +58,13 @@ def production(path):
 
 def definition(text, name):
     """The fields of `name`, and the traits that it derives."""
-    found = re.findall(rf"((?:^#\[[^\n]*\]\n)*)^(?:pub )?({name}\b.*?(?:;$|^\}}))", text, re.M | re.S)
+    found = re.findall(rf"((?:^#\[[^\n]*\]\n)*)^(?:pub(?:\([a-z]+\))? )?({name}\b[^{{;]*(?:;|\{{.*?^\}}))", text, re.M | re.S)
     if len(found) != 1:
         sys.exit(f"{len(found)} definitions of {name}")
     attributes, body = found[0]
     derives = re.findall(r"\w+", " ".join(re.findall(r"derive\((.*?)\)", attributes)))
-    return re.sub(r"#\[[^\n]*\]|\s", "", body), set(derives)
+    # The contract of a trait is only in ours.
+    return re.sub(r"#\[[^\n]*\]|\bghost [^;]*;|\bensures \{[^{}]*\}|\s", "", body), set(derives)
 
 
 def check_types():

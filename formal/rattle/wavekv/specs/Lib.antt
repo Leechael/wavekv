@@ -2,12 +2,14 @@ pub mod Paging
 pub use Rattle.wavekv.specs.Paging as paging
 pub from Rattle.wavekv.specs.Paging use Data, Slot, slot_cmp
 
-from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, suc
-from RattleGenerated.Prelude use ◌<ℤ◌, ◌≤ℤ◌, pos, ◌≡◌, ◌⊎◌, Bool, true, false, cond, not, ◌||◌, ◌&&◌, ltb, Option, None, Some, List, [], ◌∷◌, ◌++◌, length, ⊤, ℤ, ◌-ℤ◌
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌+◌, ◌^◌, suc
+from RattleGenerated.Prelude use ◌<ℤ◌, ◌≤ℤ◌, pos, ◌≡◌, ◌⊎◌, Bool, true, false, cond, not, ◌||◌, ◌&&◌, eqb, ltb, Option, None, Some, List, [], ◌∷◌, ◌++◌, length, ⊤, ℤ, ◌-ℤ◌
 pub from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less
 from Rattle.core.specs.Traits.Cmp use Ordering, and_then, is_eq, list_cmp, nat_cmp
 from Rattle.std.specs.Collections.BTree use has, lookup
 pub from Rattle.std.specs.Collections.BTree use seen
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.Int use Fits as InRange, unsigned
 from RattleIntegers.Integer use ltb_ℤ
 use Rattle.std.specs.Collections.Hashed as Hashed
 from Rattle.wavekv.types use types-Metadata as Metadata, types-Entry as Entry, ops-CoreState as CoreState,
@@ -129,6 +131,127 @@ size_of entry = length entry.key + elim entry.value as (λ _. ℕ) [ None ↦ 0 
 
 abbrev pub change_of : Option Entry → Entry → Option Change
 change_of before entry = cond (wins before entry) (Some (record { bytes = size_of entry; replaced = elim before as (λ _. Option ℕ) [ None ↦ None | Some old ↦ Some (size_of old) ] })) None
+
+-- ---- ops/gc.rs and node/collect.rt
+
+abbrev pub is_empty : List ℕ → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+abbrev pub is_listed : ℕ → List ℕ → Bool
+is_listed _ [] = false
+is_listed id (first ∷ rest) = eqb id first || is_listed id rest
+
+abbrev pub is_named : List ℕ → List (List ℕ) → Bool
+is_named _ [] = false
+is_named key (first ∷ rest) = same_key key first || is_named key rest
+
+-- No key is there twice.
+abbrev pub AreDistinct : List (List ℕ) → Type 0
+AreDistinct [] = ⊤
+AreDistinct (first ∷ rest) = (is_named first rest ≡ false) × AreDistinct rest
+
+abbrev pub Acks : Type 0
+Acks = List (ℕ × ℕ)
+
+abbrev pub ack_in : Option Acks → ℕ → Option ℕ
+ack_in None _ = None
+ack_in (Some acks) origin = Hashed.lookup acks (λ it. is_eq (nat_cmp origin it))
+
+-- The ack for an origin that a peer last reported.
+abbrev pub reported : CoreState → ℕ → ℕ → Option ℕ
+reported state peer origin = ack_in (Hashed.lookup state.peer_acks (λ it. is_eq (nat_cmp peer it))) origin
+
+abbrev pub covers : Option ℕ → ℕ → Bool
+covers None _ = false
+covers (Some ack) seq = not (ltb ack seq)
+
+abbrev pub all_cover : CoreState → (peers : List ℕ) → (origin seq : ℕ) → Bool
+all_cover _ [] _ _ = true
+all_cover state (peer ∷ rest) origin seq = covers (reported state peer origin) seq && all_cover state rest origin seq
+
+abbrev pub Marks : Type 0
+Marks = List (List ℕ × Metadata)
+
+abbrev pub mark : Marks → List ℕ → Option Metadata
+mark marks key = Hashed.lookup marks (λ other. same_key key other)
+
+abbrev pub is_deleted : Entry → Bool
+is_deleted entry = elim entry.value as (λ _. Bool) [ None ↦ true | Some _ ↦ false ]
+
+abbrev pub if_covered : CoreState → List ℕ → Entry → Option Metadata
+if_covered state peers entry =
+    cond (is_deleted entry && all_cover state peers entry.meta.node entry.meta.seq) (Some entry.meta) None
+
+abbrev pub covered_entry : CoreState → List ℕ → Option Entry → Option Metadata
+covered_entry _ _ None = None
+covered_entry state peers (Some entry) = if_covered state peers entry
+
+-- The tombstone under a key, if every peer covers it.
+abbrev pub covered : CoreState → List ℕ → List ℕ → Option Metadata
+covered state peers key = covered_entry state peers (held state key)
+
+abbrev pub is_same : Option Metadata → Metadata → Bool
+is_same None _ = false
+is_same (Some a) b = not (is_older a b) && not (is_older b a)
+
+abbrev pub may_go : List ℕ → Marks → List ℕ → Option Metadata → Bool
+may_go _ _ _ None = false
+may_go peers marks key (Some meta) = is_empty peers || is_same (mark marks key) meta
+
+-- It goes if it is marked too, or if there is no peer.
+abbrev pub is_due : CoreState → List ℕ → Marks → List ℕ → Bool
+is_due state peers marks key = may_go peers marks key (covered state peers key)
+
+abbrev pub mark_after : CoreState → List ℕ → Marks → List ℕ → Option Metadata
+mark_after state peers marks key =
+    cond (is_empty peers) (mark marks key) (cond (is_due state peers marks key) None (covered state peers key))
+
+-- The same in words: a tombstone, and there is no peer, or the call before found this same one covered and
+-- each peer reported an ack that reaches it.
+abbrev pub MayGo : CoreState → List ℕ → Marks → List ℕ → Entry → Type 0
+MayGo state peers marks key entry =
+    (entry.value ≡ None) × ((peers ≡ []) ⊎ ((mark marks key ≡ Some entry.meta)
+      × ((peer : ℕ) → is_listed peer peers ≡ true
+          → (ack : ℕ) × (reported state peer entry.meta.node ≡ Some ack) × (entry.meta.seq ≤ ack))))
+
+-- Nothing is marked under the key, or something older than `entry`.
+abbrev pub IsUnmarked : Option Metadata → Entry → Type 0
+IsUnmarked None _ = ⊤
+IsUnmarked (Some meta) entry = is_older meta entry.meta ≡ true
+
+-- ---- digest/encoding.rs
+
+abbrev pub value_bytes : Option (List ℕ) → List ℕ
+value_bytes None = [ 0 ]
+value_bytes (Some value) = 1 ∷ (little_endian 4 (length value) ++ value)
+
+abbrev pub item_bytes : List ℕ × Entry → List ℕ
+item_bytes it =
+    little_endian 4 (length it.0) ++ (it.0 ++ (little_endian 4 it.1.meta.node ++ (little_endian 8 it.1.meta.seq
+      ++ (little_endian 8 (unsigned 64 it.1.meta.timestamp) ++ value_bytes it.1.value))))
+
+abbrev pub encoded : Data → List ℕ
+encoded [] = []
+encoded (item ∷ rest) = item_bytes item ++ encoded rest
+
+abbrev pub IsShort : Option (List ℕ) → Type 0
+IsShort None = ⊤
+IsShort (Some value) = length value < 2 ^ 32
+
+-- The encoding has 32 bits for a length.
+abbrev pub HasLengths : Data → Type 0
+HasLengths [] = ⊤
+HasLengths (item ∷ rest) = (length item.0 < 2 ^ 32 × IsShort item.1.value) × HasLengths rest
+
+-- `Bounded` of Digest.lean: also, each entry is held under its own key, which is the one that is encoded.
+-- The other bounds are those of the types.
+abbrev pub FitsOne : List ℕ × Entry → Type 0
+FitsOne item = (item.1.key ≡ item.0) × (item.1.meta.node < 2 ^ 32) × (item.1.meta.seq < 2 ^ 64) × InRange 64 item.1.meta.timestamp
+
+abbrev pub Fits : Data → Type 0
+Fits [] = ⊤
+Fits (item ∷ rest) = ((length item.0 < 2 ^ 32 × IsShort item.1.value) × FitsOne item) × Fits rest
 
 -- ---- node/batch.rt
 

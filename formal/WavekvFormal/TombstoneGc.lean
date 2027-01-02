@@ -3,9 +3,9 @@ import WavekvFormal.MergeBatch
 /-!
 # Two-phase tombstone GC never resurrects a deleted key
 
-Models wavekv 2.2.0, `wavekv/src/node.rs: NodeState::collect_tombstone_garbage` (the
-`watermark` closure, the two-phase `gc_marked` rule, and the `StateOp::Clear` it issues;
-`ops.rs: CoreState::execute` arm `Clear`), together with an asynchronous cluster whose
+Models wavekv 2.2.0, `wavekv/src/node.rs: NodeState::collect_tombstone_garbage`
+(`watermark` and the two-phase `gc_marked` rule, in `ops/gc.rs`, and the `StateOp::Clear`
+it issues; `ops/apply.rs: clear`), together with an asynchronous cluster whose
 nodes send deltas, deliver them (`merge_batch`), collect, and write locally
 (`put`/`delete` with `alloc_entry_meta` stamping).
 
@@ -50,7 +50,7 @@ function `Key → Option Metadata`. Digest repair is a `send`.
 
 namespace Wavekv
 
-/-- `node.rs: collect_tombstone_garbage`, closure `watermark(origin)`: the minimum of
+/-- `ops/gc.rs: watermark(peers, origin)`: the minimum of
 `peer_acks[p][origin]` over the peers, `None` if any peer has not reported. -/
 def watermarkFrom (pa : Nat → Nat → Option Nat) (origin : Nat) : Nat → List Nat → Option Nat
   | low, [] => some low

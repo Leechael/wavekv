@@ -1,11 +1,20 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use ◌≡◌, List, None, ◌++◌, length
-from Prim.Native.Nat use ℕ
-from Rattle.wavekv.crate.given use delta-pages-all_pages-given, delta-scan-compute_delta-given, node-batch-merge-given, node-batch-merge_all-given
+from RattleGenerated.Prelude use ◌≡◌, None, List, ◌++◌, ◌&&◌, ◌||◌, cond, eqb, length, ltb, not
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.core.specs.Traits.Iterator.Counted use IsExact
+from Rattle.std.contracts use
+    string-String-read-Hidden, collections-btree_map-BTreeMap-read-Hidden, collections-btree_map-BTreeMap-kept_invariants-Hidden
+from Rattle.wavekv.crate.given use
+    delta-pages-all_pages-given, delta-scan-compute_delta-given,
+    digest-encoding-encode-given,
+    node-batch-merge-given, node-batch-merge_all-given,
+    node-collect-collect-given,
+    ops-gc-impl-CoreState-due-given, ops-gc-impl-CoreState-others-given, ops-gc-impl-CoreState-watermark-given
+from Rattle.wavekv.crate.proofs.Gc use IsOnce, due_in, marks_in, or_mark
+from Rattle.wavekv.specs use HasLengths, IsSound, SameCounters, all_cover, at, encoded, held, is_listed, is_named, mark, merged, merged_all, set_all, view
 from Rattle.wavekv.specs.Paging use IsWithin, Slot, entries_of, is_above, keep, last_seq, owed, slots, weight
-from Rattle.wavekv.specs use IsSound, at, held, merged, merged_all, set_all, view
 
 abbrev pub node-batch-merge {𝓁} : node-batch-merge-given {𝓁, _}
 node-batch-merge = record {
@@ -38,4 +47,46 @@ delta-pages-all_pages = record {
       owed now.args.store.now now.args.index.now now.args.acks.now None
       ≡ now.entries ++ owed now.args.store.now now.args.index.now now.args.acks.now now.cursor;
   loop-delta-measure = λ now. length (owed now.args.store now.args.index now.args.acks now.cursor);
+}
+
+abbrev pub digest-encoding-encode {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_map-BTreeMap-kept_invariants : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → (generics : _) → digest-encoding-encode-given {𝓁, _} generics
+digest-encoding-encode generics = record {
+  loop-key = λ now. IsExact now.key-iterator × HasLengths now.key-iterator.left
+      × (generics.S-Sink.taken now.out.old ++ encoded now.key-iterator.left ≡ generics.S-Sink.taken now.args.out.old ++ encoded now.args.data.now);
+}
+
+abbrev pub ops-gc-impl-CoreState-others {𝓁} : ops-gc-impl-CoreState-others-given {𝓁, _}
+ops-gc-impl-CoreState-others = record {
+  loop-member = λ now. (peer : ℕ) → (is_listed peer now.others || (not (eqb peer now.args.id) && is_listed peer now.member-iterator))
+      ≡ (not (eqb peer now.args.id) && is_listed peer now.args.self.now.members);
+}
+
+abbrev pub ops-gc-impl-CoreState-watermark {𝓁} : ops-gc-impl-CoreState-watermark-given {𝓁, _}
+ops-gc-impl-CoreState-watermark = record {
+  loop-peer = λ now. (seq : ℕ) → seq < 2 ^ 64 → (not (ltb now.low seq) && all_cover now.args.self.now now.peer-iterator now.args.origin seq)
+      ≡ all_cover now.args.self.now now.args.peers.now now.args.origin seq;
+}
+
+abbrev pub ops-gc-impl-CoreState-due {𝓁} : ops-gc-impl-CoreState-due-given {𝓁, _}
+ops-gc-impl-CoreState-due = record {
+  loop-key = λ now. IsExact now.key-iterator × IsOnce now.due now.key-iterator.left
+      × ((key : List ℕ) → (is_named key now.due || due_in now.args.self.now now.args.peers.now now.args.marks.old now.key-iterator.left key)
+        ≡ due_in now.args.self.now now.args.peers.now now.args.marks.old now.args.self.now.data key);
+  loop-key-2 = λ now. IsExact now.key-iterator × IsOnce now.due now.key-iterator.left
+      × ((key : List ℕ) → (is_named key now.due || due_in now.args.self.now now.args.peers.now now.args.marks.old now.key-iterator.left key)
+        ≡ due_in now.args.self.now now.args.peers.now now.args.marks.old now.args.self.now.data key)
+      × ((key : List ℕ) → or_mark (marks_in now.args.self.now now.args.peers.now now.key-iterator.left key) (mark now.found key)
+        ≡ marks_in now.args.self.now now.args.peers.now now.args.self.now.data key);
+}
+
+abbrev pub node-collect-collect {𝓁} : node-collect-collect-given {𝓁, _}
+node-collect-collect = record {
+  loop-key = λ now. SameCounters now.args.state.old now.state.old
+      × ((key : List ℕ) → cond (is_named key now.key-iterator) None (held now.state.old key)
+        ≡ cond (is_named key now.due) None (held now.args.state.old key));
+  loop-key-2 = λ now. (key : List ℕ) → cond (is_named key now.key-iterator) None (mark now.marks.old key)
+      ≡ cond (is_named key now.due) None (mark now.marks-initial.old key);
 }

@@ -1,0 +1,11 @@
+@pub(crate) fn others(&self, id: NodeId) -> Vec<NodeId>
+    ensures members { (peer : ℕ) → specs.is_listed peer result ≡ (not (eqb peer id) && specs.is_listed peer self.now.members) }
+@fn watermark(&self, peers: &[NodeId], origin: NodeId) -> Option<u64>
+    ensures reached { (seq : ℕ) → seq < 2 ^ 64 → specs.covers result seq ≡ specs.all_cover self.now peers.now origin seq }
+@fn is_covered(&self, peers: &[NodeId], meta: &Metadata) -> bool
+    ensures all { result ≡ specs.all_cover self.now peers.now meta.now.node meta.now.seq }
+@pub(crate) fn due(&self, peers: &[NodeId], marks: &mut Marks) -> Vec<String>
+    ensures due { (key : List ℕ) → specs.is_named key result ≡ specs.is_due self.now peers.now marks.old key }
+    ensures once { specs.AreDistinct result }
+    ensures marks { (key : List ℕ) → specs.is_empty peers.now ≡ false → specs.mark marks.new key ≡ specs.covered self.now peers.now key }
+    ensures alone { specs.is_empty peers.now ≡ true → marks.new ≡ marks.old }
