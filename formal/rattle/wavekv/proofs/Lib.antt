@@ -19,6 +19,7 @@ from Rattle.core.specs.Traits.Cmp use Equal, Ordering, IsTotalOrder, is_eq, list
 from Rattle.std.specs.Collections.BTree use Ascends, altered, lookup
 from Rattle.std.specs.Lemmas.Ordered use lookup-inserted, lookup-removed
 from Rattle.wavekv.crate.needs use
+    ops-apply-impl-CoreState-clear-returns-clause-keeps-goal,
     node-batch-two_replicas-returns-clause-converge-goal,
     node-winners-impl-Winners-into_entries-returns-clause-applied-goal,
     node-winners-impl-Winners-place-in_bounds-value-goal,
@@ -235,3 +236,9 @@ node-batch-two_replicas-returns-clause-converge known key =
       ∙ ap (λ state. merged state (joined ys) key) start
       ∙ sym (ap (λ state. state key) (as_one_batch (held known.args.b.old) ys))
       ∙ sym (known.merge_all-2.ensures.in_turn key)
+
+pub ops-apply-impl-CoreState-clear-returns-clause-keeps {𝓁} : ops-apply-impl-CoreState-clear-returns-clause-keeps-goal {𝓁}
+ops-apply-impl-CoreState-clear-returns-clause-keeps known key other =
+    let alters = known.remove.ensures.removes.1 in
+    let finds = lookup-removed text_total known.args.key.now key known.borrow-index_remove_for_key.new.data (alters.0).0.ascends in
+    grind only (finds, alters.1, other, text_same key known.args.key.now, known.end-self, known.index_remove_for_key.ensures.«data»)

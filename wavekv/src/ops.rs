@@ -1,6 +1,7 @@
 mod apply;
+mod gc;
 
-use crate::types::{Entry, NodeId, PeerState};
+use crate::types::{Entry, Metadata, NodeId, PeerState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -97,6 +98,9 @@ struct CoreStateV1Repr {
     peers: HashMap<NodeId, PeerState>,
     next_seq: u64,
 }
+
+/// Tombstones that a GC call found collectable, by key.
+pub(crate) type Marks = HashMap<String, Metadata>;
 
 /// Core state: the minimal state that defines the database.
 ///
@@ -195,10 +199,7 @@ impl CoreState {
     pub fn execute(&mut self, op: StateOp) {
         match op {
             StateOp::Set(entry) => self.set(entry),
-            StateOp::Clear(key) => {
-                self.index_remove_for_key(&key);
-                self.data.remove(&key);
-            }
+            StateOp::Clear(key) => self.clear(&key),
             // ---- v1 WAL replay only, below ----
             StateOp::UpdatePeerAck {
                 peer_id, ack_seq, ..

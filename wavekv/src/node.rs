@@ -5,7 +5,7 @@ use crate::admission::{Admission, NodeConfig};
 use crate::delta::compute_delta;
 use crate::digest::StateDigest;
 use crate::lww::{beats, stamp};
-use crate::ops::{CoreState, StateOp};
+use crate::ops::{CoreState, Marks, StateOp};
 use crate::sync::{SyncEnvelope, SyncMessage, SyncResponse};
 use crate::types::{Entry, Metadata, NodeId};
 use crate::wal::WriteAheadLog;
@@ -98,7 +98,7 @@ pub struct NodeState {
 
     /// Tombstones the previous GC call found collectable. Only these may be cleared
     /// by the next call; see [`NodeState::collect_tombstone_garbage`].
-    gc_marked: HashMap<String, Metadata>,
+    gc_marked: Marks,
 
     entries_merged: u64,
     entries_rejected: u64,
@@ -1026,12 +1026,7 @@ impl NodeState {
     // -----------------------------------------------------------------------
 
     pub fn get_peers(&self) -> Vec<NodeId> {
-        self.core
-            .members()
-            .iter()
-            .filter(|&&id| id != self.id)
-            .copied()
-            .collect()
+        self.core.others(self.id)
     }
 
     pub fn get_all_nodes(&self) -> Vec<NodeId> {
@@ -1104,50 +1099,12 @@ impl NodeState {
     /// No embedder in this repository calls this method, so the cost above is latent.
     pub fn collect_tombstone_garbage(&mut self) -> Result<usize> {
         let peers = self.get_peers();
-        if peers.is_empty() {
-            // A single-node cluster has nobody to resurrect from.
-            let keys: Vec<String> = self
-                .core
-                .data()
-                .iter()
-                .filter(|(_, e)| e.is_deleted())
-                .map(|(k, _)| k.clone())
-                .collect();
-            let removed = keys.len();
-            self.execute_ops(keys.into_iter().map(StateOp::Clear).collect())?;
-            return Ok(removed);
-        }
-
-        let watermark = |origin: NodeId| -> Option<u64> {
-            let mut low = u64::MAX;
-            for peer in &peers {
-                let reported = self
-                    .core
-                    .peer_acks_for(*peer)
-                    .and_then(|m| m.get(&origin).copied())?;
-                low = low.min(reported);
-            }
-            Some(low)
-        };
-
-        let collectable: HashMap<String, Metadata> = self
-            .core
-            .data()
-            .iter()
-            .filter(|(_, entry)| entry.is_deleted())
-            .filter(|(_, entry)| watermark(entry.meta.node).is_some_and(|w| w >= entry.meta.seq))
-            .map(|(key, entry)| (key.clone(), entry.meta))
-            .collect();
-        let marked = std::mem::replace(&mut self.gc_marked, collectable);
-        let due: Vec<String> = self
-            .gc_marked
-            .iter()
-            .filter(|(key, meta)| marked.get(*key) == Some(*meta))
-            .map(|(key, _)| key.clone())
-            .collect();
-
+        let due = self.core.due(&peers, &mut self.gc_marked);
         let removed = due.len();
         self.execute_ops(due.iter().cloned().map(StateOp::Clear).collect())?;
+        if peers.is_empty() {
+            return Ok(removed);
+        }
         for key in &due {
             self.gc_marked.remove(key);
         }

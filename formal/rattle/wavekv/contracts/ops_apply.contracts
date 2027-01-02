@@ -14,6 +14,12 @@
     ensures least { self.new.next_seq ≤ max self.old.next_seq (entry.meta.seq + 1) }
     ensures foreign { entry.meta.node ≢ self.old.id → self.new.next_seq ≡ self.old.next_seq }
     ensures rest { specs.SameAcks self.old self.new }
+@pub(super) fn clear(&mut self, key: &str)
+    ensures gone { specs.held self.new key.now ≡ None }
+    ensures keeps { (other : List ℕ) → other ≢ key.now → specs.held self.new other ≡ specs.held self.old other }
+    ensures frees { (slot : specs.Slot) → specs.slot_held self.old key.now ≡ Some slot → specs.listed self.new slot ≡ false }
+    ensures others { (slot : specs.Slot) → specs.slot_held self.old key.now ≢ Some slot → specs.listed self.new slot ≡ specs.listed self.old slot }
+    ensures rest { specs.SameCounters self.old self.new }
 @pub fn bump_ack(&mut self, origin: NodeId, seq: u64)
     ensures grows { specs.ack self.old origin ≤ specs.ack self.new origin }
     ensures raises { seq < 2 ^ 64 - 1 → specs.ack self.new origin ≡ max (specs.ack self.old origin) seq }

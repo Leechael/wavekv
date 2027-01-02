@@ -37,6 +37,12 @@ impl CoreState {
         // needed. Acks move only via own writes or R1 batch-then-ack adoption.
     }
 
+    /// Hold nothing for `key`.
+    pub(super) fn clear(&mut self, key: &str) {
+        self.index_remove_for_key(key);
+        self.data.remove(key);
+    }
+
     /// Raise `acks[origin]` monotonically. Lowering an ack is never done implicitly;
     /// see [`CoreState::reset_ack`] for the deliberate repair path.
     pub fn bump_ack(&mut self, origin: NodeId, seq: u64) {

@@ -36,7 +36,7 @@ CALLS = {
     "offer(": 1,
     "into_entries(": 1,
     "self.set(": 1,
-    "index_remove_for_key(": 1,
+    "self.clear(": 1,
 }
 # A second function of these names could be called instead. Of the methods, rustc refuses a second one.
 FREE = ["beats", "stamp", "compare_entries", "compute_delta", "entry_weight"]

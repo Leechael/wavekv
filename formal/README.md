@@ -75,7 +75,7 @@ contract fails there.
 | `lww.rs` | `cmp` is the exact `(timestamp, node, seq)` order, and it is total. `beats` is true if nothing is held or the candidate is greater in that order, and only then. `stamp` is never below the clock, is above the held timestamp (unless that is `i64::MAX`), and is at most one above it or the clock itself. |
 | `node/winners.rs` | How `merge_batch` picks the winners of a batch before it applies any. `offer` stages an entry if and only if it beats what its key holds after the entries before it, and reports the sizes that the capacity check counts. The staged entries have different keys. |
 | `delta/scan.rs` | `compute_delta`, for every store, acks, cursor and limits. The page is the next part of what the peer is owed: the held entries above its acks and after the cursor, in the order of the index, with none left out. `page` is `None` only if nothing is left. Otherwise the cursor is the seq of the last entry, the next owed entry has another seq, and it did not fit. An entry goes over a limit only if it is the first one or has the seq of the one before. So each page has an entry if one is owed. It assumes that the index fits the entries and that their sizes add up to less than 2^64. A third premise, `words`, says that the ids and seqs in the index are `u32` and `u64`. Their types make that true, but Rattle does not know it for the items of a set. |
-| `ops/apply.rs` | `set` holds the entry and leaves other keys alone. It removes the index item of the entry that it replaces, adds the new one, and leaves the others, also where two keys share a `(node, seq)`. It raises `next_seq` past an own seq, and only for an own entry and only that far. `bump_ack` raises one ack to the maximum and never lowers it. For a seq of `u64::MAX`, which does not occur in normal operation, only the latter is stated. No other field changes. `max_own_seq` is the highest own seq in the index, or 0. |
+| `ops/apply.rs` | `set` holds the entry and leaves other keys alone. It removes the index item of the entry that it replaces, adds the new one, and leaves the others, also where two keys share a `(node, seq)`. It raises `next_seq` past an own seq, and only for an own entry and only that far. `bump_ack` raises one ack to the maximum and never lowers it. For a seq of `u64::MAX`, which does not occur in normal operation, only the latter is stated. `clear` removes one key and its index item, and nothing else. No other field changes. `max_own_seq` is the highest own seq in the index, or 0. |
 
 Some theorems join these contracts. They are functions in `rattle/wavekv/src` that call the functions above
 and decide nothing themselves:
@@ -102,14 +102,14 @@ formal/rattle/negatives.py   # 84 wrong edits, each has to be refused; some minu
 ```
 
 - `contracts/` has the contracts, one block for each function, and `specs/` the words they use.
-- `proofs/` has the proofs that Rattle doesn't find by itself. They name the steps of `set`,
+- `proofs/` has the proofs that Rattle doesn't find by itself. They name the steps of `set`, `clear`,
   `index_remove_for_key`, `winner`, `place`, `max_own_seq` and `compute_delta`, so a harmless rewrite of these
   can need a new proof.
 - `src/types.rt`, `src/node.rt`, `src/ops.rt` and `src/delta.rt` repeat the types that these files use.
 - `link.py` adds the contracts. It also checks that the repeated types have the fields and derives of
   the real ones, that cargo compiles these files and no second `beats`, `stamp`, `compare_entries`,
   `compute_delta`, `entry_weight` or `cmp` of `Metadata`, and that the number of calls of `beats`, `stamp`,
-  `offer`, `into_entries`, `set`, `index_remove_for_key`, `compute_delta` and `max_own_seq` is as expected.
+  `offer`, `into_entries`, `set`, `clear`, `compute_delta` and `max_own_seq` is as expected.
 
 ### When it fails
 
