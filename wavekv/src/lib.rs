@@ -62,6 +62,7 @@ pub mod digest;
 mod lww;
 pub mod node;
 pub mod ops;
+mod persist;
 pub mod sync;
 pub mod types;
 pub mod wal;

@@ -59,7 +59,7 @@ def decideStep (admit : Entry → Bool) (data : State) (w : List Entry) (e : Ent
   else w
 
 /-- `node.rs: NodeState::merge_batch`: decide, then apply the winners as `Set`
-(`Winners::into_entries` followed by `replay_ops`). -/
+(`Winners::into_entries` followed by `NodeState::apply`). -/
 def mergeBatch (admit : Entry → Bool) (data : State) (es : List Entry) : State :=
   (es.foldl (decideStep admit data) []).foldl setEntry data
 

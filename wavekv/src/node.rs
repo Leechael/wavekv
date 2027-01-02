@@ -6,6 +6,7 @@ use crate::delta::compute_delta;
 use crate::digest::StateDigest;
 use crate::lww::{beats, stamp};
 use crate::ops::{CoreState, Marks, StateOp};
+use crate::persist::{self, Journal, Logged, Replacement, Saved, Snapshot};
 use crate::sync::{SyncEnvelope, SyncMessage, SyncResponse};
 use crate::types::{Entry, Metadata, NodeId};
 use crate::wal::WriteAheadLog;
@@ -75,7 +76,7 @@ pub struct NodeState {
     core: CoreState,
 
     /// WAL for durability - included in state to ensure atomic updates
-    wal: Option<WriteAheadLog>,
+    journal: Journal<WriteAheadLog>,
 
     /// Optional snapshot path for full state persistence
     snapshot_path: Option<PathBuf>,
@@ -106,9 +107,6 @@ pub struct NodeState {
     /// ack map. See [`NodeState::begin_bootstrap`].
     bootstrap_pending: bool,
 
-    /// Durable ops written after an in-flight snapshot was encoded.
-    wal_tail: Option<Vec<StateOp>>,
-
     /// When the log was last forced to disk, which is where the deferred sync
     /// window is measured from. Seeded at open, so the first window is a window
     /// rather than an immediate sync on the first check.
@@ -119,39 +117,74 @@ pub struct NodeState {
 struct PendingSnapshot {
     path: PathBuf,
     encoded: Vec<u8>,
+    /// The temporary file, until it is synced.
+    file: Option<BufWriter<File>>,
 }
 
 impl PendingSnapshot {
-    fn write(&self) -> Result<()> {
+    fn tmp_path(&self) -> PathBuf {
+        self.path.with_extension("snapshot.tmp")
+    }
+
+    fn write(mut self) -> Result<Saved> {
+        let saved = persist::save(&mut self)?;
+        debug!("persisted snapshot to {:?}", self.path);
+        Ok(saved)
+    }
+}
+
+impl Replacement for PendingSnapshot {
+    type Error = anyhow::Error;
+
+    fn write(&mut self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp_path = self.path.with_extension("snapshot.tmp");
-        {
-            let mut writer = BufWriter::new(
-                OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&tmp_path)?,
-            );
-            writer.write_all(&self.encoded)?;
-            writer.flush()?;
-            writer.get_ref().sync_all()?;
-        }
+        let mut writer = BufWriter::new(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(self.tmp_path())?,
+        );
+        writer.write_all(&self.encoded)?;
+        writer.flush()?;
+        self.file = Some(writer);
+        Ok(())
+    }
 
+    fn sync(&mut self) -> Result<()> {
+        let writer = self
+            .file
+            .take()
+            .ok_or_else(|| anyhow!("no snapshot to sync"))?;
+        writer.get_ref().sync_all()?;
+        Ok(())
+    }
+
+    /// Until `publish` is done, the node starts from the backup.
+    fn set_aside(&mut self) -> Result<()> {
         if self.path.exists() {
             let backup = self.path.with_extension("snapshot.bak");
             let _ = fs::rename(&self.path, &backup);
         }
-        fs::rename(&tmp_path, &self.path)?;
+        Ok(())
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        fs::rename(self.tmp_path(), &self.path)?;
+        Ok(())
+    }
+
+    fn settle(&mut self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             File::open(parent)?.sync_all()?;
         }
-        debug!("persisted snapshot to {:?}", self.path);
         Ok(())
     }
 }
+
+impl Snapshot for PendingSnapshot {}
 
 enum WatchPattern {
     Exact(String),
@@ -332,42 +365,40 @@ impl NodeState {
         let Some(pending) = self.begin_persist(true)? else {
             return Ok(());
         };
-        let written = pending.write();
-        self.finish_persist(written.is_ok())?;
-        written
+        self.finish_persist(pending.write())
     }
 
     fn begin_persist(&mut self, force: bool) -> Result<Option<PendingSnapshot>> {
         if !force && !self.dirty {
             return Ok(None);
         }
-        if self.wal_tail.is_some() {
+        // Before the state is encoded, which can take long
+        if self.journal.in_flight() {
             bail!("a snapshot is already in flight");
         }
 
         let path = self.snapshot_path()?.to_path_buf();
         let encoded = rmp_serde::to_vec(&SnapshotFile::from_state(self))?;
-        self.dirty = false;
-        if self.wal.is_some() {
-            self.wal_tail = Some(Vec::new());
+        if !self.journal.begin() {
+            bail!("a snapshot is already in flight");
         }
-        Ok(Some(PendingSnapshot { path, encoded }))
+        self.dirty = false;
+        Ok(Some(PendingSnapshot {
+            path,
+            encoded,
+            file: None,
+        }))
     }
 
-    fn finish_persist(&mut self, written: bool) -> Result<()> {
-        let tail = self.wal_tail.take().unwrap_or_default();
-        if !written {
-            self.dirty = true;
-            return Ok(());
-        }
-        let Some(wal) = self.wal.as_mut() else {
-            return Ok(());
+    fn finish_persist(&mut self, written: Result<Saved>) -> Result<()> {
+        let finished = match written {
+            Ok(saved) => self.journal.finish(Some(saved)),
+            Err(err) => self.journal.finish(None).and(Err(err)),
         };
-        if let Err(err) = wal.replace_with_ops(&tail) {
+        if finished.is_err() {
             self.dirty = true;
-            return Err(err);
         }
-        Ok(())
+        finished
     }
 
     fn notify_watchers(&mut self, key: &str) {
@@ -402,43 +433,35 @@ impl NodeState {
         receiver
     }
 
-    /// Execute state operations, persisting the durable ones.
+    /// Execute state operations, and log them first.
     ///
-    /// v2's WAL carries only `Set`/`Clear`; ack bookkeeping is volatile by design, so
+    /// v2's WAL carries only data and membership; ack bookkeeping is volatile by design, so
     /// an idle sync round no longer costs an fsync.
-    fn execute_ops(&mut self, ops: Vec<StateOp>) -> Result<()> {
-        self.execute_ops_impl(ops, true)
+    fn execute_ops(&mut self, mut ops: Vec<StateOp>) -> Result<()> {
+        ops.retain(|op| !self.core.is_noop(op));
+        debug_assert!(ops.iter().all(StateOp::is_durable));
+        let logged = self.append_durable(ops)?;
+        self.apply(logged);
+        Ok(())
     }
 
-    fn execute_ops_impl(&mut self, ops: Vec<StateOp>, write_to_wal: bool) -> Result<()> {
-        let ops: Vec<_> = ops
-            .into_iter()
-            .filter(|op| {
-                if self.core.is_noop(op) {
-                    trace!("skipping noop op: {op:?}");
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect();
-
+    /// Change the memory, which is always behind the log.
+    fn apply(&mut self, logged: Logged) {
+        let mut ops = logged.into_ops();
+        ops.retain(|op| {
+            let noop = self.core.is_noop(op);
+            if noop {
+                trace!("skipping noop op: {op:?}");
+            }
+            !noop
+        });
         if ops.is_empty() {
-            return Ok(());
+            return;
         }
-
-        // Gated on there being a log at all: a memory-only node would otherwise
-        // clone every durable op for `append_durable` to discard.
-        if write_to_wal && self.wal.is_some() {
-            let durable: Vec<StateOp> = ops.iter().filter(|op| op.is_durable()).cloned().collect();
-            self.append_durable(&durable)?;
-        }
-
         for op in ops {
             self.execute_op(op);
         }
         self.mark_dirty();
-        Ok(())
     }
 
     fn execute_op(&mut self, op: StateOp) {
@@ -469,10 +492,6 @@ impl NodeState {
         if let Some(key) = changed_key {
             self.notify_watchers(&key);
         }
-    }
-
-    fn replay_ops(&mut self, ops: Vec<StateOp>) -> Result<()> {
-        self.execute_ops_impl(ops, false)
     }
 
     // -----------------------------------------------------------------------
@@ -578,47 +597,30 @@ impl NodeState {
 
         let merged = staged.decided;
         let ops = staged.into_ops();
-        if let Err(err) = self.append_durable(&ops) {
-            // Nothing has been applied, so this round changed nothing at all.
-            // Reporting it incomplete parks ack adoption (rule R1); the peer
-            // offers the same entries next round, and because they are still
-            // absent from memory they are decided and appended again.
-            error!("failed to append a merged batch to the WAL: {err:#}");
-            return (0, rejected, false);
-        }
-        if let Err(err) = self.replay_ops(ops) {
-            error!("failed to apply a merged batch: {err:#}");
-            return (0, rejected, false);
-        }
+        let logged = match self.append_durable(ops) {
+            Ok(logged) => logged,
+            Err(err) => {
+                // Nothing has been applied, so this round changed nothing at all.
+                // Reporting it incomplete parks ack adoption (rule R1); the peer
+                // offers the same entries next round, and because they are still
+                // absent from memory they are decided and appended again.
+                error!("failed to append a merged batch to the WAL: {err:#}");
+                return (0, rejected, false);
+            }
+        };
+        self.apply(logged);
         self.entries_merged += merged as u64;
 
         (merged, rejected, complete)
     }
 
-    /// Append durable ops to the log, and to the tail an in-flight snapshot
-    /// will be rebased onto.
+    /// Append ops to the log, and to the tail an in-flight snapshot will be rebased onto.
     ///
     /// Whether the append is forced to disk before returning is the policy in
-    /// [`NodeConfig::wal_sync_interval`]. Either way the bytes reach the kernel
-    /// here, and either way the ops reach `wal_tail`: a rotation must carry
-    /// what the log holds, not what the disk has confirmed.
-    fn append_durable(&mut self, ops: &[StateOp]) -> Result<()> {
-        if ops.is_empty() {
-            return Ok(());
-        }
+    /// [`NodeConfig::wal_sync_interval`]. Either way the bytes reach the kernel here.
+    fn append_durable(&mut self, ops: Vec<StateOp>) -> Result<Logged> {
         let deferred = self.config.wal_sync_interval.is_some();
-        let Some(wal) = self.wal.as_mut() else {
-            return Ok(());
-        };
-        if deferred {
-            wal.append_ops(ops)?;
-        } else {
-            wal.write_ops(ops)?;
-        }
-        if let Some(tail) = self.wal_tail.as_mut() {
-            tail.extend_from_slice(ops);
-        }
-        Ok(())
+        self.journal.append(ops, deferred)
     }
 
     /// Force the log to disk if the configured window has elapsed.
@@ -633,8 +635,8 @@ impl NodeState {
         };
         let now = Instant::now();
         if !self
-            .wal
-            .as_ref()
+            .journal
+            .log()
             .is_some_and(|wal| wal.has_unsynced_appends())
         {
             // Deliberately does not restart the window. It is measured from the
@@ -658,14 +660,14 @@ impl NodeState {
     }
 
     fn sync_wal_now(&mut self, now: Instant) -> Result<bool> {
-        let Some(wal) = self.wal.as_mut() else {
+        let Some(wal) = self.journal.log() else {
             return Ok(false);
         };
         if !wal.has_unsynced_appends() {
             self.wal_synced_at = now;
             return Ok(false);
         }
-        wal.sync()?;
+        self.journal.sync()?;
         self.wal_synced_at = now;
         Ok(true)
     }
@@ -677,7 +679,7 @@ impl NodeState {
     /// an embedder can graph this, and a test can pin "one batch, one fsync"
     /// without timing anything.
     pub fn wal_sync_count(&self) -> u64 {
-        self.wal.as_ref().map_or(0, |wal| wal.sync_count())
+        self.journal.log().map_or(0, |wal| wal.sync_count())
     }
 
     // -----------------------------------------------------------------------
@@ -1177,7 +1179,7 @@ impl NodeState {
             n_kvs: self.core.data().len(),
             next_seq: self.core.next_seq(),
             dirty: self.dirty,
-            wal: self.wal.is_some(),
+            wal: self.journal.log().is_some(),
             digest: self.state_digest().to_hex(),
             entries_merged: self.entries_merged,
             entries_rejected: self.entries_rejected,
@@ -1195,7 +1197,7 @@ impl Node {
         let state = NodeState {
             id,
             core: CoreState::new(id, peer_ids),
-            wal: None,
+            journal: Journal::new(None),
             snapshot_path: None,
             watchers: Vec::new(),
             dirty: false,
@@ -1206,7 +1208,6 @@ impl Node {
             entries_merged: 0,
             entries_rejected: 0,
             bootstrap_pending: false,
-            wal_tail: None,
             wal_synced_at: Instant::now(),
         };
         Self {
@@ -1238,12 +1239,13 @@ impl Node {
         }
 
         let wal = WriteAheadLog::new(&wal_path, id)?;
-        let existing_ops = wal.read_all_ops()?;
+        let journal = Journal::new(Some(wal));
+        let existing_ops = journal.read()?;
 
         let mut state = NodeState {
             id,
             core: CoreState::new(id, peers),
-            wal: Some(wal),
+            journal,
             snapshot_path: Some(snapshot_path.clone()),
             watchers: Vec::new(),
             dirty: false,
@@ -1254,7 +1256,6 @@ impl Node {
             entries_merged: 0,
             entries_rejected: 0,
             bootstrap_pending: false,
-            wal_tail: None,
             wal_synced_at: Instant::now(),
         };
 
@@ -1263,13 +1264,7 @@ impl Node {
         }
         state.data_bytes = state.core.data().values().map(entry_storage_bytes).sum();
 
-        if !existing_ops.is_empty() {
-            info!(
-                "recovering {} state operations from WAL",
-                existing_ops.len()
-            );
-            state.replay_ops(existing_ops)?;
-        }
+        state.apply(existing_ops);
         // A v1 WAL/snapshot pair may leave next_seq behind the entries it replayed.
         state.recover_next_seq();
 
@@ -1330,8 +1325,7 @@ impl Node {
         };
 
         let written = pending.write();
-        self.write().finish_persist(written.is_ok())?;
-        written.map(|()| true)
+        self.write().finish_persist(written).map(|()| true)
     }
 
     pub fn state_digest(&self) -> StateDigest {
@@ -1364,8 +1358,8 @@ mod persistence_tests {
 
         let pending = node.write().begin_persist(false).unwrap().unwrap();
         node.write().put("during".into(), b"2".to_vec()).unwrap();
-        pending.write().unwrap();
-        node.write().finish_persist(true).unwrap();
+        let written = pending.write();
+        node.write().finish_persist(written).unwrap();
 
         drop(node);
         let reopened = Node::new_with_persistence(1, vec![], dir.path()).unwrap();
@@ -1600,7 +1594,7 @@ mod persistence_tests {
         let node = Node::new_with_persistence(1, vec![], dir.path()).unwrap();
         node.write().delete("k".to_string()).unwrap();
         // Break the log: appends fail from here.
-        node.write().wal.as_mut().unwrap().close().unwrap();
+        node.write().journal.log_mut().unwrap().close().unwrap();
         assert!(node.write().collect_tombstone_garbage().is_err());
         assert_eq!(node.read().get_all_including_tombstones().len(), 1);
     }
@@ -1620,7 +1614,7 @@ mod persistence_tests {
         let node = Node::new_with_persistence(1, vec![2], dir.path()).unwrap();
 
         // Break the log: appends fail from here.
-        node.write().wal.as_mut().unwrap().close().unwrap();
+        node.write().journal.log_mut().unwrap().close().unwrap();
 
         let (merged, rejected, complete) = node.write().merge_batch(envelope_from(2, 10));
         assert_eq!(
@@ -1635,8 +1629,8 @@ mod persistence_tests {
 
         // The peer offers the same entries again, and this time the log takes them.
         node.write()
-            .wal
-            .as_mut()
+            .journal
+            .log_mut()
             .unwrap()
             .replace_with_ops(&[])
             .unwrap();
@@ -1714,7 +1708,7 @@ mod persistence_tests {
     /// The same rotation, but the writes arrive as a merged batch.
     ///
     /// A batch defers its append to the end of the round, so it has to feed
-    /// `wal_tail` at that point rather than per entry. If it does not, the
+    /// the tail at that point rather than per entry. If it does not, the
     /// snapshot rotation replaces the log with a tail that never heard of the
     /// round, and everything the peer sent while the snapshot was in flight is
     /// gone at the next restart.
@@ -1741,8 +1735,8 @@ mod persistence_tests {
             .collect();
         node.write().merge_push(env).unwrap();
 
-        pending.write().unwrap();
-        node.write().finish_persist(true).unwrap();
+        let written = pending.write();
+        node.write().finish_persist(written).unwrap();
 
         drop(node);
         let reopened = Node::new_with_persistence(1, vec![2], dir.path()).unwrap();
@@ -1785,8 +1779,8 @@ mod persistence_tests {
 
         let pending = node.write().begin_persist(false).unwrap().unwrap();
         assert!(node.write().persist_to_disk().is_err());
-        pending.write().unwrap();
-        node.write().finish_persist(true).unwrap();
+        let written = pending.write();
+        node.write().finish_persist(written).unwrap();
     }
 }
 

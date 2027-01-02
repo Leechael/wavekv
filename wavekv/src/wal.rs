@@ -2,6 +2,7 @@ mod record;
 
 use self::record::record_end;
 use crate::ops::StateOp;
+use crate::persist::{self, Log, Replacement, Saved};
 use crate::types::NodeId;
 use anyhow::{anyhow, bail, Context as _, Result};
 use fs_err::{self as fs, File, OpenOptions};
@@ -434,31 +435,12 @@ impl WriteAheadLog {
     /// written and fsynced. This is used after snapshotting: an ENOSPC/EIO while
     /// preserving writes that raced the snapshot must not delete their old WAL copy.
     pub fn replace_with_ops(&mut self, ops: &[StateOp]) -> Result<()> {
-        let tmp_path = self.file_path.with_extension("wal.tmp");
-        if let Err(err) = fs::remove_file(&tmp_path) {
-            if err.kind() != ErrorKind::NotFound {
-                return Err(err.into());
-            }
-        }
-
-        let mut replacement = WriteAheadLog::new(&tmp_path, self.node_id)?;
-        if let Err(err) = replacement
-            .write_ops(ops)
-            .and_then(|()| replacement.close())
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-
-        self.close()?;
-        if let Err(err) = fs::rename(&tmp_path, &self.file_path) {
-            // The rename did not happen, so reopen the still-authoritative old WAL.
-            let _ = self.open_for_writing();
-            return Err(err.into());
-        }
-        if let Some(parent) = self.file_path.parent() {
-            File::open(parent)?.sync_all()?;
-        }
+        persist::replace(&mut NewLog {
+            tmp_path: self.file_path.with_extension("wal.tmp"),
+            replacement: None,
+            old: self,
+            ops,
+        })?;
 
         self.sequence = 0;
         self.open_for_writing()
@@ -466,6 +448,86 @@ impl WriteAheadLog {
 
     pub fn path(&self) -> &Path {
         &self.file_path
+    }
+}
+
+impl Log for WriteAheadLog {
+    type Error = anyhow::Error;
+
+    fn read(&self) -> Result<Vec<StateOp>> {
+        self.read_all_ops()
+    }
+
+    fn append(&mut self, ops: &[StateOp]) -> Result<()> {
+        self.append_ops(ops)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        WriteAheadLog::sync(self)
+    }
+
+    fn replace(&mut self, ops: &[StateOp], _saved: Saved) -> Result<()> {
+        self.replace_with_ops(ops)
+    }
+}
+
+/// The steps of [`WriteAheadLog::replace_with_ops`].
+struct NewLog<'a> {
+    old: &'a mut WriteAheadLog,
+    ops: &'a [StateOp],
+    tmp_path: PathBuf,
+    /// The log in the temporary file, until it is synced.
+    replacement: Option<WriteAheadLog>,
+}
+
+impl Replacement for NewLog<'_> {
+    type Error = anyhow::Error;
+
+    fn write(&mut self) -> Result<()> {
+        if let Err(err) = fs::remove_file(&self.tmp_path) {
+            if err.kind() != ErrorKind::NotFound {
+                return Err(err.into());
+            }
+        }
+        let mut replacement = WriteAheadLog::new(&self.tmp_path, self.old.node_id)?;
+        if let Err(err) = replacement.append_ops(self.ops) {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(err);
+        }
+        self.replacement = Some(replacement);
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        let mut replacement = self
+            .replacement
+            .take()
+            .ok_or_else(|| anyhow!("no new WAL to sync"))?;
+        if let Err(err) = replacement.close() {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn set_aside(&mut self) -> Result<()> {
+        self.old.close()
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        if let Err(err) = fs::rename(&self.tmp_path, &self.old.file_path) {
+            // The rename did not happen, so reopen the still-authoritative old WAL.
+            let _ = self.old.open_for_writing();
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn settle(&mut self) -> Result<()> {
+        if let Some(parent) = self.old.file_path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
     }
 }
 
