@@ -1319,7 +1319,12 @@ impl Node {
                 "recovering {} state operations from WAL",
                 existing_ops.len()
             );
-            state.replay_ops(existing_ops)?;
+            // One at a time: `execute_ops_impl` skips what changes nothing, and judges a
+            // whole batch by the state before it. In a log, a `Clear` or a `RemovePeer`
+            // often undoes a record further up, and would be skipped.
+            for op in existing_ops {
+                state.replay_ops(vec![op])?;
+            }
         }
         // A v1 WAL/snapshot pair may leave next_seq behind the entries it replayed.
         state.recover_next_seq();
