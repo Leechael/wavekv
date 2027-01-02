@@ -3,6 +3,8 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Batch
 pub mod Converge
+pub mod Digest
+pub mod Gc
 pub mod Order
 pub mod Own
 pub mod Pages
@@ -14,12 +16,28 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Prim.Native.Nat use ℕ
 from RattleGenerated.Prelude use ◌++◌, ◌≡◌, ◌≢◌, Option, None, Some, List, Bool, true, false, inl, inr, [], ◌∷◌, ⊤
 from Rattle.core.specs.Lemmas.Traits.Cmp use text_total
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
 from Rattle.core.specs.Lemmas.Traits.Hash use default_hasher
 from Rattle.core.specs.Traits.Cmp use Equal, Ordering, IsTotalOrder, is_eq, list_cmp, nat_cmp
 from Rattle.std.specs.Collections.BTree use Ascends, altered, lookup
 from Rattle.std.specs.Lemmas.Ordered use lookup-inserted, lookup-removed
 from Rattle.wavekv.crate.needs use
+    digest-encoding-encode-loop-key-preserved-goal,
+    digest-encoding-encode-returns-clause-encoded-goal,
+    digest-same_bytes-encode-requires-clause-lengths-goal,
+    digest-same_bytes-encode-2-requires-clause-lengths-goal,
+    digest-same_bytes-returns-clause-same-goal,
+    node-collect-collect-loop-key-2-preserved-goal,
+    node-collect-collect-returns-clause-safe-goal,
+    node-collect-one_period-returns-clause-never-goal,
     ops-apply-impl-CoreState-clear-returns-clause-keeps-goal,
+    ops-gc-impl-CoreState-due-loop-key-2-preserved-goal,
+    ops-gc-impl-CoreState-due-loop-key-preserved-goal,
+    ops-gc-impl-CoreState-due-returns-clause-due-goal,
+    ops-gc-impl-CoreState-due-returns-clause-marks-goal,
+    ops-gc-impl-CoreState-due-returns-then-is_empty-clause-due-goal,
+    ops-gc-impl-CoreState-others-loop-member-preserved-goal,
+    ops-impl-CoreState-execute_clear-returns-clause-clears-goal,
     node-batch-two_replicas-returns-clause-converge-goal,
     node-winners-impl-Winners-into_entries-returns-clause-applied-goal,
     node-winners-impl-Winners-place-in_bounds-value-goal,
@@ -60,10 +78,17 @@ from Rattle.wavekv.crate.proofs.Batch use
     all_set, apart_pushed, apart_set, at_place, first_pushed, first_set, no_place, place_inside, place_pushed, place_set, same_swapped
 from Rattle.wavekv.crate.proofs.Order use slot_itself, slot_same, slot_total, text_itself, text_same
 from Rattle.wavekv.crate.proofs.Converge use as_one_batch, convergence
-from Rattle.wavekv.specs use AreApart, Slot, at, held, joined, merged, same_key, place_of, slot_cmp, slot_of
+from Rattle.wavekv.crate.proofs.Digest use encoded_once, eq_if_same, gathered, has_lengths, item_is, item_then, nothing_more, one_more
+from Rattle.wavekv.crate.proofs.Gc use
+    IsOnce, all_reach, due_held, empty_is, goes, listed_pushed, marks_held, marks_in, named_pushed, older_still,
+    once_named, once_skipped, or_mark_thrice, stays
+from Rattle.wavekv.types use types-Entry as Entry
+from Rattle.wavekv.specs use AreApart, Slot, at, encoded, held, if_covered, joined, mark, merged, same_key, place_of, slot_cmp, slot_of
 use Rattle.std.specs.Collections.Hashed as Hashed
 from native.List use set
 from std.Bool use cond
+from Rattle.std.contracts use
+    string-String-read-Hidden, collections-btree_map-BTreeMap-read-Hidden, collections-btree_map-BTreeMap-kept_invariants-Hidden
 from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
 
 -- ---- ops/apply.rs
@@ -237,8 +262,174 @@ node-batch-two_replicas-returns-clause-converge known key =
       ∙ sym (ap (λ state. state key) (as_one_batch (held known.args.b.old) ys))
       ∙ sym (known.merge_all-2.ensures.in_turn key)
 
+-- ---- ops/gc.rs and node/collect.rt
+
 pub ops-apply-impl-CoreState-clear-returns-clause-keeps {𝓁} : ops-apply-impl-CoreState-clear-returns-clause-keeps-goal {𝓁}
 ops-apply-impl-CoreState-clear-returns-clause-keeps known key other =
     let alters = known.remove.ensures.removes.1 in
     let finds = lookup-removed text_total known.args.key.now key known.borrow-index_remove_for_key.new.data (alters.0).0.ascends in
     grind only (finds, alters.1, other, text_same key known.args.key.now, known.end-self, known.index_remove_for_key.ensures.«data»)
+
+pub ops-impl-CoreState-execute_clear-returns-clause-clears {𝓁} : ops-impl-CoreState-execute_clear-returns-clause-clears-goal {𝓁}
+ops-impl-CoreState-execute_clear-returns-clause-clears known other = by_case (same_key other known.args.key.now) refl where
+  by_case : (b : Bool) → same_key other known.args.key.now ≡ b
+      → held known.args.self.new other ≡ cond b None (held known.args.self.old other)
+  by_case true same = ap (held known.args.self.new) (text_same other known.args.key.now same) ∙ known.clear.ensures.gone
+  by_case false apart = known.clear.ensures.keeps other λ is. grind only (apart, is, text_itself other)
+
+pub ops-gc-impl-CoreState-others-loop-member-preserved {𝓁} : ops-gc-impl-CoreState-others-loop-member-preserved-goal {𝓁}
+ops-gc-impl-CoreState-others-loop-member-preserved known peer =
+    grind (known.loop-member.invariant peer, listed_pushed peer known.in-Some.field-0.now known.loop-member.others)
+
+pub ops-gc-impl-CoreState-due-loop-key-preserved {𝓁} : ops-gc-impl-CoreState-due-loop-key-preserved-goal {𝓁}
+ops-gc-impl-CoreState-due-loop-key-preserved known =
+    let item : List ℕ × Entry = (known.in-Some.field-0.0.now, known.in-Some.field-0.1.now) in
+    let left : known.loop-key.key-iterator.left ≡ item ∷ known.borrow-next.new.left = grind in
+    let before = subst (IsOnce known.loop-key.due) left known.loop-key.invariant.1 in
+    let once : IsOnce known.if-is_none.due known.borrow-next.new.left =
+      elim known.if-is_none.branch [
+        inl way ↦ subst (λ names. IsOnce names known.borrow-next.new.left)
+            (sym (grind only (way.due-is, way.push.ensures.value, way.clone.ensures.value)))
+            (once_named known.loop-key.due item known.borrow-next.new.left before)
+      | inr way ↦ subst (λ names. IsOnce names known.borrow-next.new.left) (sym way.due-is)
+            (once_skipped known.loop-key.due item known.borrow-next.new.left before) ] in
+    (grind, once, λ key. grind (known.loop-key.invariant.2 key, named_pushed key known.in-Some.field-0.0.now known.loop-key.due))
+
+pub ops-gc-impl-CoreState-due-returns-then-is_empty-clause-due {𝓁} : ops-gc-impl-CoreState-due-returns-then-is_empty-clause-due-goal {𝓁}
+ops-gc-impl-CoreState-due-returns-then-is_empty-clause-due known key =
+    let state = known.args.self.now in
+    grind (known.loop-key.invariant.2 key, due_held state known.args.peers.now known.args.marks.old key state.«data» known.iter.ensures.valid.ascends)
+
+pub ops-gc-impl-CoreState-due-returns-clause-due {𝓁} : ops-gc-impl-CoreState-due-returns-clause-due-goal {𝓁}
+ops-gc-impl-CoreState-due-returns-clause-due known key =
+    let state = known.args.self.now in
+    grind (known.loop-key-2.invariant.2 key, due_held state known.args.peers.now known.args.marks.old key state.«data» known.iter-2.ensures.valid.ascends)
+
+pub ops-gc-impl-CoreState-due-returns-clause-marks {𝓁} : ops-gc-impl-CoreState-due-returns-clause-marks-goal {𝓁}
+ops-gc-impl-CoreState-due-returns-clause-marks known key some_peer =
+    let state = known.args.self.now in
+    grind (known.loop-key-2.invariant.3 key, marks_held state known.args.peers.now known.args.marks.old key state.«data» known.iter-2.ensures.valid.ascends)
+
+pub ops-gc-impl-CoreState-due-loop-key-2-preserved {𝓁} : ops-gc-impl-CoreState-due-loop-key-2-preserved-goal {𝓁}
+ops-gc-impl-CoreState-due-loop-key-2-preserved known =
+    let key = known.in-Some-next.field-0.0.now in
+    let some_peer = empty_is known.args.peers.now ∙ sym known.is_empty.ensures.value ∙ known.if-is_empty.is in
+    let item : List ℕ × Entry = (key, known.in-Some-next.field-0.1.now) in
+    let rest = known.borrow-next-2.new.left in
+    let left : known.loop-key-2.key-iterator.left ≡ item ∷ rest = grind (known.next-2.ensures.value, known.in-Some-next.is) in
+    let before = subst (IsOnce known.loop-key-2.due) left known.loop-key-2.invariant.1 in
+    let skipped = once_skipped known.loop-key-2.due item rest before in
+    elim known.after-if-is_none.branch [
+      inl way ↦
+        (grind,
+          elim way.if-eq.branch [
+            inl found ↦ subst (λ names. IsOnce names rest)
+                (sym (grind only (way.due-is, found.due-is, found.push-then-eq.ensures.value, found.clone-then-eq.ensures.value)))
+                (once_named known.loop-key-2.due item rest before)
+          | inr new ↦ subst (λ names. IsOnce names rest) (sym (way.due-is ∙ new.due-is)) skipped ],
+          λ other. grind (known.loop-key-2.invariant.2 other, named_pushed other key known.loop-key-2.due, some_peer,
+            way.get.ensures.value default_hasher),
+          λ other.
+            let state = known.args.self.now in
+            let peers = known.args.peers.now in
+            let entry = known.in-Some-next.field-0.1.now in
+            let here = same_key other key in
+            let assigned : mark known.after-if-is_none.found other ≡ cond here (Some entry.meta) (mark known.loop-key-2.found other) =
+              grind only ((way.insert.ensures.value default_hasher).1.lookups other, same_swapped other key,
+                way.clone-then-is_covered.ensures.value, way.found-is) in
+            let is_covered : if_covered state peers entry ≡ Some entry.meta =
+              grind only (known.is_none-2.ensures.value, way.if-is_none-2.is, way.is_covered.ensures.all, way.if-is_covered.is) in
+            grind only (assigned, is_covered, left, known.loop-key-2.invariant.3 other,
+              or_mark_thrice (marks_in state peers known.borrow-next-2.new.left other) (cond here (Some entry.meta) None) (mark known.loop-key-2.found other)))
+    | inr way ↦
+        (grind, subst (λ names. IsOnce names rest) (sym way.due-is) skipped,
+          λ other. grind (known.loop-key-2.invariant.2 other), λ other. grind (known.loop-key-2.invariant.3 other)) ]
+
+pub node-collect-collect-loop-key-2-preserved {𝓁} : node-collect-collect-loop-key-2-preserved-goal {𝓁}
+node-collect-collect-loop-key-2-preserved known other =
+    grind (known.loop-key-2.invariant other, (known.remove.ensures.value default_hasher).1.lookups other,
+      same_swapped other known.in-Some-next.field-0.now)
+
+pub node-collect-collect-returns-clause-safe {𝓁} : node-collect-collect-returns-clause-safe-goal {𝓁}
+node-collect-collect-returns-clause-safe known key entry is gone =
+    goes known.args.state.old known.args.peers.now known.args.marks.old key entry is
+      (grind (is, gone, known.loop-key.invariant.1 key, known.due-due.ensures.due key))
+
+pub node-collect-one_period-returns-clause-never {𝓁} : node-collect-one_period-returns-clause-never-goal {𝓁}
+node-collect-one_period-returns-clause-never known old newer is older unmarked kept =
+    let key = old.key in
+    let start = held known.args.state.old in
+    let first = all_reach known.args.early start key newer is in
+    let is_first = known.merge_all.ensures.in_turn key ∙ first.1 in
+    let stays = stays known.borrow-merge_all.new known.args.peers.now known.args.marks.old key first.0 newer
+        known.requires.peers is_first first.2 unmarked in
+    let still : held known.borrow-collect-2.new key ≡ Some first.0 = grind only (known.collect.ensures.store key, stays, is_first) in
+    let last = all_reach known.args.late (held known.borrow-collect-2.new) key first.0 still in
+    let is_last : Some last.0 ≡ Some old = sym last.1 ∙ sym (known.merge_all-2.ensures.in_turn key) ∙ kept in
+    grind only (is_last, last.2, older_still old.meta newer.meta (first.0).meta older first.2)
+
+-- ---- digest.rs
+
+pub digest-same_bytes-encode-requires-clause-lengths {𝓁} : digest-same_bytes-encode-requires-clause-lengths-goal {𝓁}
+digest-same_bytes-encode-requires-clause-lengths known =
+    has_lengths known.args.a.now known.requires.fits.0
+
+pub digest-same_bytes-encode-2-requires-clause-lengths {𝓁} : digest-same_bytes-encode-2-requires-clause-lengths-goal {𝓁}
+digest-same_bytes-encode-2-requires-clause-lengths known =
+    has_lengths known.args.b.now known.requires.fits.1
+
+pub digest-same_bytes-returns-clause-same {𝓁} : digest-same_bytes-returns-clause-same-goal {𝓁}
+digest-same_bytes-returns-clause-same known =
+    let one : known.borrow-encode.new ≡ encoded known.args.a.now = grind only (known.encode.ensures.encoded,
+      known.new-one.ensures.value) in
+    let other : known.borrow-encode-2.new ≡ encoded known.args.b.now = grind only (known.encode-2.ensures.encoded,
+      known.new-other.ensures.value) in
+    (λ same. encoded_once known.args.a.now known.args.b.now known.requires.fits.0 known.requires.fits.1
+        (sym one ∙ same_if_list_eq _ _ _ (sym known.eq.ensures.value ∙ same) (λ a b is. grind only (is)) ∙ other),
+      λ same. known.eq.ensures.value ∙ eq_if_same _ _ _ (one ∙ ap encoded same ∙ sym other) (λ a. grind))
+
+pub digest-encoding-encode-returns-clause-encoded {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_map-BTreeMap-kept_invariants : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → digest-encoding-encode-returns-clause-encoded-goal {𝓁}
+digest-encoding-encode-returns-clause-encoded generics known =
+    grind (known.loop-key.invariant, nothing_more (generics.S-Sink.taken known.loop-key.out))
+
+pub digest-encoding-encode-loop-key-preserved {𝓁} : ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_map-BTreeMap-read : collections-btree_map-BTreeMap-read-Hidden {𝓁}⦄
+    → ⦃the-collections-btree_map-BTreeMap-kept_invariants : collections-btree_map-BTreeMap-kept_invariants-Hidden {𝓁}⦄
+    → digest-encoding-encode-loop-key-preserved-goal {𝓁}
+digest-encoding-encode-loop-key-preserved generics known =
+    let taken = generics.S-Sink.taken in
+    let before = taken known.loop-key.out in
+    let item : List ℕ × Entry = (known.in-Some.field-0.0.now, known.in-Some.field-0.1.now) in
+    let rest = encoded known.borrow-next.new.left in
+    let five = taken known.borrow-take-5.new in
+    let first_five : (r : List ℕ) → five ++ r ≡ before ++ (known.to_le_bytes.result ++ (known.as_bytes.result.now
+          ++ (known.to_le_bytes-2.result ++ (known.to_le_bytes-3.result ++ (known.to_le_bytes-4.result ++ r))))) =
+      λ r. gathered _ _ _ _ _ _ _ _ _ _ _ r known.take.ensures.value known.take-2.ensures.value known.take-3.ensures.value
+        known.take-4.ensures.value known.take-5.ensures.value in
+    let one_item : taken known.match-value.out ++ rest ≡ before ++ item_then item rest =
+      elim known.match-value.branch [
+        inl way ↦
+          let last = one_more (taken way.borrow-take-in-None.new) five [ 0 ] rest way.take-in-None.ensures.value in
+          grind only (way.out-is, last, first_five (0 ∷ rest), way.in-None.is, known.len.ensures.value, known.to_le_bytes.ensures.value,
+            known.as_bytes.ensures.same, known.to_le_bytes-2.ensures.value, known.to_le_bytes-3.ensures.value,
+              known.to_le_bytes-4.ensures.value)
+      | inr way ↦
+          let value = way.deref.result.now in
+          let size = way.to_le_bytes-in-Some.result in
+          let flagged = taken way.borrow-take-in-Some.new in
+          let sized = taken way.borrow-take-in-Some-2.new in
+          let last = one_more (taken way.borrow-take-in-Some-3.new) sized value rest way.take-in-Some-3.ensures.value in
+          let second = one_more sized flagged size (value ++ rest) way.take-in-Some-2.ensures.value in
+          let first = one_more flagged five [ 1 ] (size ++ (value ++ rest)) way.take-in-Some.ensures.value in
+          grind only (way.out-is, last, second, first, first_five (1 ∷ (size ++ (value ++ rest))), way.in-Some-value.is,
+            way.deref.ensures.value, way.len-in-Some.ensures.value, way.to_le_bytes-in-Some.ensures.value, known.len.ensures.value,
+              known.to_le_bytes.ensures.value,
+            known.as_bytes.ensures.same, known.to_le_bytes-2.ensures.value, known.to_le_bytes-3.ensures.value,
+              known.to_le_bytes-4.ensures.value) ] in
+    let left : known.loop-key.key-iterator.left ≡ item ∷ known.borrow-next.new.left = grind in
+    (grind, grind,
+      one_item ∙ ap (λ it. before ++ it) (sym (item_is item rest)) ∙ ap (λ it. before ++ encoded it) (sym left)
+        ∙ known.loop-key.invariant.2)

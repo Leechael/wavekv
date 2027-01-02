@@ -22,8 +22,8 @@ cd formal && lake build
 | `Lww` | `lww.rs`: `beats`; `node.rs`: `sync`; `ops.rs`: `execute(Set)` | per-key and whole-state merge is a join-semilattice; `convergence` (strong eventual consistency) |
 | `MergeBatch` | `node/winners.rs`; `node.rs`: `merge_batch`, `alloc_entry_meta`, `put`/`delete`; `admission.rs`: `check_clock` | the staged batch equals one-at-a-time merge; convergence under entry-only admission; a counterexample for clock admission; local writes always beat the held entry, so convergence includes them |
 | `Delta` | `delta/scan.rs`: `compute_delta` | resuming from each page cursor yields exactly the owed entries, once each |
-| `TombstoneGc` | `node.rs`: `collect_tombstone_garbage` (two-phase `gc_marked`); `ops.rs`: `execute(Clear)` | GC clears only tombstones that every peer acked and the previous call marked; no older value is ever held again under the delivery bound |
-| `Digest` | `digest.rs`: `StateDigest::compute` | the length-prefixed encoding is injective, so digests are equal iff states are |
+| `TombstoneGc` | `node.rs`: `collect_tombstone_garbage`; `ops/gc.rs` (two-phase `gc_marked`); `ops/apply.rs`: `clear` | GC clears only tombstones that every peer acked and the previous call marked; no older value is ever held again under the delivery bound |
+| `Digest` | `digest.rs`: `StateDigest::compute`; `digest/encoding.rs` | the length-prefixed encoding is injective, so digests are equal iff states are |
 
 Each module's header names the Rust functions it mirrors, its assumptions, and the
 gap between model and code. Several Rust unit tests are restated as `example`s.
@@ -76,6 +76,8 @@ contract fails there.
 | `node/winners.rs` | How `merge_batch` picks the winners of a batch before it applies any. `offer` stages an entry if and only if it beats what its key holds after the entries before it, and reports the sizes that the capacity check counts. The staged entries have different keys. |
 | `delta/scan.rs` | `compute_delta`, for every store, acks, cursor and limits. The page is the next part of what the peer is owed: the held entries above its acks and after the cursor, in the order of the index, with none left out. `page` is `None` only if nothing is left. Otherwise the cursor is the seq of the last entry, the next owed entry has another seq, and it did not fit. An entry goes over a limit only if it is the first one or has the seq of the one before. So each page has an entry if one is owed. It assumes that the index fits the entries and that their sizes add up to less than 2^64. A third premise, `words`, says that the ids and seqs in the index are `u32` and `u64`. Their types make that true, but Rattle does not know it for the items of a set. |
 | `ops/apply.rs` | `set` holds the entry and leaves other keys alone. It removes the index item of the entry that it replaces, adds the new one, and leaves the others, also where two keys share a `(node, seq)`. It raises `next_seq` past an own seq, and only for an own entry and only that far. `bump_ack` raises one ack to the maximum and never lowers it. For a seq of `u64::MAX`, which does not occur in normal operation, only the latter is stated. `clear` removes one key and its index item, and nothing else. No other field changes. `max_own_seq` is the highest own seq in the index, or 0. |
+| `ops/gc.rs` | What a GC call removes. `due` names a tombstone if and only if every peer reported an ack that reaches it and the call before found the same one covered, or if there are no peers. It never names a live entry, and no key twice. If there are peers, the marks that it leaves are all the covered tombstones of this call. `others` is the members without the node itself. |
+| `digest/encoding.rs` | `encode` gives exactly the documented bytes for each entry, in the order of the map, for keys and values shorter than 4 GiB. |
 
 Some theorems join these contracts. They are functions in `rattle/wavekv/src` that call the functions above
 and decide nothing themselves:
@@ -92,24 +94,35 @@ and decide nothing themselves:
   `Delta.lean`, proved again for the Rust function.
 - `execute_set` in `ops.rt`: `compute_delta` needs an index that has the items of the held entries and no
   others. `set` keeps it so.
+- `collect` in `node/collect.rt`: a whole GC call, as `gcCall` in `TombstoneGc.lean`. What it removes was a
+  tombstone that every peer acknowledged and the call before had marked, or there is no peer. Live entries and
+  all other entries stay.
+- `one_period` in `node/collect.rt`: why there are two phases. A key is deleted or written again, and no call
+  has marked that yet. Then batches arrive, one GC call runs, and more batches arrive. Whatever is in them, an
+  older entry of the key is not held at the end. This is about one node and one call. `no_resurrection` in
+  `TombstoneGc.lean` is about a whole cluster, and is only proved for the model.
+- `same_bytes` in `digest.rt`: two states have the same bytes if and only if they are the same. That different
+  bytes give different SHA-256 hashes is assumed.
 
 To run it, put the [v0.1.0-preview.4 package](https://github.com/rattle-foundation/rattle/releases/tag/v0.1.0-preview.4)
 for Linux x86-64 on `PATH`. It also needs Python 3.11.
 
 ```sh
 formal/rattle/verify.sh      # a few seconds
-formal/rattle/negatives.py   # 84 wrong edits, each has to be refused; some minutes, not in CI
+formal/rattle/negatives.py   # 115 wrong edits, each has to be refused; some minutes, not in CI
 ```
 
 - `contracts/` has the contracts, one block for each function, and `specs/` the words they use.
 - `proofs/` has the proofs that Rattle doesn't find by itself. They name the steps of `set`, `clear`,
-  `index_remove_for_key`, `winner`, `place`, `max_own_seq` and `compute_delta`, so a harmless rewrite of these
-  can need a new proof.
-- `src/types.rt`, `src/node.rt`, `src/ops.rt` and `src/delta.rt` repeat the types that these files use.
+  `index_remove_for_key`, `winner`, `place`, `max_own_seq`, `compute_delta`, `due` and `encode`, so a
+  harmless rewrite of these can need a new proof.
+- `src/types.rt`, `src/node.rt`, `src/ops.rt`, `src/delta.rt` and `src/digest.rt` repeat the types that these
+  files use.
 - `link.py` adds the contracts. It also checks that the repeated types have the fields and derives of
   the real ones, that cargo compiles these files and no second `beats`, `stamp`, `compare_entries`,
   `compute_delta`, `entry_weight` or `cmp` of `Metadata`, and that the number of calls of `beats`, `stamp`,
-  `offer`, `into_entries`, `set`, `clear`, `compute_delta` and `max_own_seq` is as expected.
+  `offer`, `into_entries`, `set`, `compute_delta`, `max_own_seq`, `clear`, `others`, `due` and
+  `encode` is as expected.
 
 ### When it fails
 
@@ -140,6 +153,15 @@ What this doesn't cover:
   between two pages.
 - **The index after `Clear` and after a load.** That these two leave an index that fits the entries is
   tested, not proved.
+- **The rest of `collect_tombstone_garbage`.** It passes the keys through the WAL to `clear` and then takes
+  them out of the marks. `collect` repeats the order of these calls. The tests in
+  `wavekv/tests/gc_and_digest.rs` compare the real function with a plain model.
+- **Whether an ack is true.** The proof says that each peer *reported* an ack that reaches the tombstone.
+  If a peer reports more than it holds, or if a member is missing in the list, a deleted key can come back.
+  The same holds for a message that is older than one GC period.
+- **The hasher.** `digest.rs` passes the bytes to SHA-256. Tests with fixed digests check this.
+  `same_bytes` also assumes that an entry is held under its own key, and that keys and values are shorter
+  than 4 GiB.
 - **The other callers.** `sync`, admission, the ack rules R1 to R5 and the WAL are not
   proved here. `wavekv/tests/merge_rules.rs` and the other tests check how they use these functions, but
   only for the cases that they try.

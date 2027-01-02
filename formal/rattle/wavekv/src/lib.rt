@@ -1,10 +1,11 @@
 #![total]
 #![targets("x86_64-linux")]
 
-//! The merge core of wavekv. link.py writes `delta::scan`, `lww`, `node::winners` and `ops::apply` from the files of the
-//! same name in wavekv/src.
+//! Files of wavekv that are proved. link.py writes `delta::scan`, `digest::encoding`, `lww`, `node::winners`,
+//! `ops::apply` and `ops::gc` from the files of the same name in wavekv/src.
 
 pub mod delta;
+pub mod digest;
 pub mod lww;
 pub mod node;
 pub mod ops;

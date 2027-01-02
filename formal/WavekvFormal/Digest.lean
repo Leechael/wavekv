@@ -3,7 +3,7 @@ import WavekvFormal.Lww
 /-!
 # State digest: equal digests iff equal data maps
 
-Models `wavekv/src/digest.rs: StateDigest::compute`: SHA-256 over, for each
+Models `wavekv/src/digest.rs: StateDigest::compute` and `digest/encoding.rs`: SHA-256 over, for each
 `(key, entry)` in `BTreeMap` order,
 `u32_le(len key) ++ key ++ u32_le node ++ u64_le seq ++ i64_le timestamp ++
 (0x00 | 0x01 ++ u32_le(len value) ++ value)`.

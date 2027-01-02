@@ -22,6 +22,11 @@ NEXT_SEQ = f"        if entry.meta.node == self.id {{\n            self.next_seq
 END = "        self.data.insert(entry.key.clone(), entry);\n"
 PLACE = "        self.place(entry);\n"
 CLOSE = "                .remove(&(existing.meta.node, existing.meta.seq, key.to_string()));\n        }\n"
+REMOVE = "        self.data.remove(key);\n"
+REPORTED = "            let reported = *self.peer_acks.get(peer)?.get(&origin)?;\n"
+FOUND = "                found.insert(key.clone(), entry.meta);\n"
+ALONE = "            return due;\n"
+DUE = "self.core.due(&peers, &mut self.gc_marked)"
 
 # Name, file, the function and clause that refuse it or a text of the message, and the replacements
 EDITS = [
@@ -101,7 +106,33 @@ EDITS = [
     ("own_seq_of_earlier_node", "ops/apply.rs", "max_own_seq held", [("Bound::Included((self.id,", "Bound::Included((NodeId::MIN,")]),
     ("own_seq_without_any", "ops/apply.rs", "max_own_seq held", [(".unwrap_or(0)", ".unwrap_or(1)")]),
     ("own_seq_from_the_middle", "ops/apply.rs", "max_own_seq greatest", [("Bound::Included((self.id, 0,", "Bound::Included((self.id, 9,")]),
+    # Tombstone collection and the digest
+    ("clear_other_key", "ops/apply.rs", "clear gone", [(REMOVE, '        self.data.remove("");\n')]),
+    ("clear_drops_others", "ops/apply.rs", "clear keeps", [(REMOVE, REMOVE + '        self.data.remove("");\n')]),
+    ("clear_keeps_index", "ops/apply.rs", "clear frees", [("self.index_remove_for_key(key);", 'self.index_remove_for_key("");')]),
+    ("clear_drops_index", "ops/apply.rs", "clear others", [(REMOVE, REMOVE + "        self.origin_index.clear();\n")]),
+    ("clear_drops_ack", "ops/apply.rs", "clear rest", [(REMOVE, REMOVE + "        self.acks.remove(&self.id);\n")]),
+    ("others_with_itself", "ops/gc.rs", "others loop-member-preserved", [("if *member != id {", "if *member >= id {")]),
+    ("watermark_highest", "ops/gc.rs", "watermark loop-peer-preserved", [("low.min(reported)", "low.max(reported)")]),
+    ("watermark_one_more", "ops/gc.rs", "watermark reached", [("Some(low)\n    }", "Some(low.saturating_add(1))\n    }")]),
+    ("watermark_skips_silent_peer", "ops/gc.rs", "watermark loop-peer-preserved", [(REPORTED, "            let Some(acks) = self.peer_acks.get(peer) else {\n                continue;\n            };\n            let reported = *acks.get(&origin)?;\n")]),
+    ("covered_one_early", "ops/gc.rs", "is_covered all", [("low >= meta.seq", "low.saturating_add(1) >= meta.seq")]),
+    ("covered_without_ack", "ops/gc.rs", "is_covered all", [("None => false", "None => true")]),
+    ("due_at_once", "ops/gc.rs", "due loop-key-2-preserved", [("                }\n" + FOUND, "                } else {\n                    due.push(key.clone());\n                }\n" + FOUND)]),
+    ("due_twice", "ops/gc.rs", "found no proof of `known.after-if-is_none.due ≡ known.loop-key-2.due ++ known.in-Some-next", [("                    due.push(key.clone());\n                }\n" + FOUND, "                    due.push(key.clone());\n                    due.push(key.clone());\n                }\n" + FOUND)]),
+    ("due_twice_alone", "ops/gc.rs", "due loop-key-preserved", [("due.push(key.clone());\n                }\n            }\n            return", "due.push(key.clone());\n                    due.push(key.clone());\n                }\n            }\n            return")]),
+    ("due_live_entries", "ops/gc.rs", "found no proof of `known.if-is_some.due ≡ known.loop-key-2.due ++ known.in-Some-next", [(FOUND + "            }\n", FOUND + "            }\n            if entry.value.is_some() {\n                due.push(key.clone());\n            }\n")]),
+    ("due_live_entries_alone", "ops/gc.rs", "due loop-key-preserved", [("due.push(key.clone());\n                }\n            }\n            return", "due.push(key.clone());\n                }\n                if entry.value.is_some() {\n                    due.push(key.clone());\n                }\n            }\n            return")]),
+    ("due_keeps_old_marks", "ops/gc.rs", "due marks", [("*marks = found;", "marks.extend(found);")]),
+    ("due_drops_marks_alone", "ops/gc.rs", "due alone", [(ALONE, "            marks.clear();\n" + ALONE)]),
+    ("due_drops_keys", "ops/gc.rs", "due due", [("        *marks = found;\n", "        *marks = found;\n        due.clear();\n")]),
+    ("encode_deleted_as_held", "digest/encoding.rs", "only where one has `0` (expected) and the other has `1` (found)", [("[0x00]", "[0x01]")]),
+    ("encode_seq_twice", "digest/encoding.rs", "encode loop-key-preserved", [("entry.meta.timestamp.to", "entry.meta.seq.to")]),
+    ("encode_other_length", "digest/encoding.rs", "encode loop-key-preserved", [("value.len() as u32", "key.len() as u32")]),
+    ("encode_inner_key", "digest/encoding.rs", "encode loop-key-preserved", [("out.take(key.as_bytes())", "out.take(entry.key.as_bytes())")]),
+    ("encode_more_at_the_end", "digest/encoding.rs", "encode encoded", [("            }\n        }\n    }\n}", "            }\n        }\n    }\n    out.take(&[0x00]);\n}")]),
     # Each function returns, for every input.
+    ("watermark_panics", "ops/gc.rs", "CoreState-watermark-panics_only_if", [(REPORTED, REPORTED + "            assert!(reported < u64::MAX);\n")]),
     ("beats_panics", "lww.rs", "lww-beats-panics_only_if", [("    match current {\n        Some(current)", "    assert!(candidate.meta.timestamp < i64::MAX);\n    match current {\n        Some(current)")]),
     ("set_panics", "ops/apply.rs", "CoreState-set-panics_only_if", [(NEXT_SEQ, "        if entry.meta.seq == u64::MAX {\n            panic!();\n        }\n" + NEXT_SEQ)]),
     ("ack_never_ends", "ops/apply.rs", "goal loop-seq-smaller", [("        let slot = self.acks", "        while seq == u64::MAX {}\n        let slot = self.acks")]),
@@ -111,6 +142,12 @@ EDITS = [
     ("second_cmp", "types.rs", "`impl Metadata` has a method `cmp`", [("impl Metadata {", "impl Metadata {\n    pub fn cmp(&self, other: &Self) -> std::cmp::Ordering {\n        self.timestamp.cmp(&other.timestamp)\n    }\n")]),
     ("other_file", "lib.rs", "a `#[path]` attribute", [("mod lww;", '#[path = "lww.rs"]\nmod lww;')]),
     ("second_beats", "node.rs", "2 functions have the name `beats`", [("use crate::lww::{beats, stamp};", "use crate::lww::stamp;"), ("impl StagedBatch {", "fn beats(_: Option<&Entry>, _: &Entry) -> bool {\n    true\n}\n\nimpl StagedBatch {")]),
+    ("marks_by_other_type", "ops.rs", "type Marks is not as in ops.rs", [("type Marks = HashMap<String, Metadata>", "type Marks = HashMap<String, Metadata, std::hash::RandomState>")]),
+    ("sink_with_more", "digest.rs", "trait Sink is not as in digest.rs", [("fn take(&mut self, bytes: &[u8]);", "fn take(&mut self, bytes: &[u8]);\n\n    fn end(&mut self) {}")]),
+    ("clear_call_gone", "ops.rs", "`self.clear(` is called 0 times", [("self.clear(&key)", "{\n                self.data.remove(&key);\n            }")]),
+    ("due_call_gone", "node.rs", "`core.due(` is called 0 times", [(DUE, "Vec::<String>::new()")]),
+    ("others_call_gone", "node.rs", "`core.others(` is called 0 times", [("self.core.others(self.id)", "self.core.members().to_vec()")]),
+    ("encode_call_gone", "digest.rs", "`encoding::encode(` is called 0 times", [("encoding::encode(data, &mut hasher);", "for key in data.keys() {\n            hasher.update(key);\n        }")]),
     ("call_gone", "ops.rs", "`self.set(` is called 0 times", [("self.set(entry)", "{\n                self.data.insert(entry.key.clone(), entry);\n            }")]),
 ]
 
@@ -138,6 +175,11 @@ def run(name, file, reason, changes):
     return "refused" if refused_for(reason, said) else f"refused, but not for {reason}"
 
 
+def names(goal):
+    """The full name of a goal, and the name of its clause alone."""
+    return {goal, goal.removeprefix("returns-clause-"), re.sub(r"^returns-(?:[\w-]+-)?clause-", "", goal)}
+
+
 def refused_for(reason, said):
     """Whether the output has the text `reason`, or a goal of that function and clause fails.
 
@@ -149,11 +191,13 @@ def refused_for(reason, said):
     for error in said.split("\nerror: ")[1:]:
         title = error.splitlines()[0]
         if found := re.match(r"`(?:.*-)?(\w+)` has goals", title):
-            failed |= {f"{found[1]} {goal}" for goal in re.findall(r"^    goal (?:returns-clause-)?([\w-]+)", error, re.M)}
+            for goal in re.findall(r"^    goal ([^ ,]+)", error, re.M):
+                failed |= {f"{found[1]} {name}" for name in names(goal)}
         elif "the goal fails" in error and (found := re.search(r"--> proofs/(\w+).antt:(\d+)", error)):
             proofs = (HERE / f"wavekv/proofs/{found[1]}.antt").read_text(encoding="utf-8").splitlines()
-            above = re.findall(r"^ *pub (?:\w+-)+?impl-\w+-(\w+)-returns-clause-(\w+) |^ *pub \S+?-(compute_delta)-(\S+) ", "\n".join(proofs[: int(found[2])]), re.M)
-            failed |= {" ".join(part for part in above[-1] if part)} if above else set()
+            above = re.findall(r"^ *pub \S*?(\w+)-((?:returns|loop)-\S+) ", "\n".join(proofs[: int(found[2])]), re.M)
+            if above:
+                failed |= {f"{above[-1][0]} {name}" for name in names(above[-1][1])}
     return reason in failed
 
 

@@ -1,0 +1,45 @@
+//! What one GC call does, and what the second phase is for. As in batch.rt, these functions only call the
+//! linked ones, in the order in which `collect_tombstone_garbage` of wavekv/src/node.rs does.
+
+use super::batch::merge_all;
+use crate::ops::{CoreState, Marks};
+use crate::types::{Entry, NodeId};
+
+/// `gcCall` of formal/WavekvFormal/TombstoneGc.lean. `safe` is its `gcCall_only_clears_marked`, and `live`
+/// is `gcCall_keeps_live`.
+pub fn collect(state: &mut CoreState, peers: &[NodeId], marks: &mut Marks)
+    ensures store { (key : List ℕ) → specs.held state.new key ≡ cond (specs.is_due state.old peers.now marks.old key) None (specs.held state.old key) }
+    ensures marks { (key : List ℕ) → specs.mark marks.new key ≡ specs.mark_after state.old peers.now marks.old key }
+    ensures safe { (key : List ℕ) (entry : types.types-Entry) → specs.held state.old key ≡ Some entry → specs.held state.new key ≡ None → specs.MayGo state.old peers.now marks.old key entry }
+    ensures live { (key : List ℕ) (entry : types.types-Entry) → specs.held state.old key ≡ Some entry → entry.value ≢ None → specs.held state.new key ≡ Some entry }
+    ensures rest { specs.SameCounters state.old state.new }
+{
+    let due = state.due(peers, marks);
+    for key in &due {
+        state.execute_clear(key);
+    }
+    if peers.is_empty() {
+        return;
+    }
+    for key in &due {
+        marks.remove(key);
+    }
+}
+
+/// The key is deleted or written again, and no earlier call has marked that. Then any number of batches
+/// arrive before the next call, and any number after it. Whatever is in them, no older entry of the key is
+/// held at the end.
+pub fn one_period(
+    state: &mut CoreState,
+    peers: &[NodeId],
+    marks: &mut Marks,
+    early: Vec<Vec<Entry>>,
+    late: Vec<Vec<Entry>>,
+)
+    requires peers { specs.is_empty peers.now ≡ false }
+    ensures never { (old newer : types.types-Entry) → specs.held state.old old.key ≡ Some newer → specs.is_older old.meta newer.meta ≡ true → specs.IsUnmarked (specs.mark marks.old old.key) newer → specs.held state.new old.key ≢ Some old }
+{
+    merge_all(state, early);
+    collect(state, peers, marks);
+    merge_all(state, late);
+}

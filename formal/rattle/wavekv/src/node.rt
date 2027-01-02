@@ -1,6 +1,7 @@
 //! `Winners` and `Change` of wavekv/src/node.rs. link.py compares them.
 
 mod batch;
+mod collect;
 pub mod winners;
 
 use crate::types::Entry;
