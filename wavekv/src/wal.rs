@@ -1,3 +1,6 @@
+mod record;
+
+use self::record::record_end;
 use crate::ops::StateOp;
 use crate::types::NodeId;
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -183,12 +186,8 @@ impl WriteAheadLog {
         Ok(header)
     }
 
-    /// Scan the record region and report the last intact sequence number together with
-    /// the byte offset at which the undamaged prefix ends.
-    ///
-    /// The stopping rules mirror `read_all_ops` exactly: whatever replay refuses to
-    /// cross is what the writer must overwrite. If the two ever disagreed, records
-    /// would land on the far side of a wall replay never passes.
+    /// Report the last intact sequence number together with the byte offset at which the
+    /// undamaged prefix ends. That is where replay stops, and the writer goes on from there.
     fn scan_valid_prefix<R: Read + Seek>(
         &self,
         reader: &mut R,
@@ -204,50 +203,73 @@ impl WriteAheadLog {
         reader.seek(SeekFrom::Current(header_len as i64))?;
         let mut valid_end = 4 + header_len;
 
-        loop {
-            let mut entry_len_bytes = [0u8; 4];
-            if let Err(err) = reader.read_exact(&mut entry_len_bytes) {
-                if err.kind() == ErrorKind::UnexpectedEof {
-                    break;
-                }
-                return Err(err).context("Failed to scan WAL entry length");
-            }
-            let entry_len = u32::from_le_bytes(entry_len_bytes);
-
-            // A corrupt length field must not turn into a multi-gigabyte allocation.
-            if entry_len as u64 > file_len.saturating_sub(valid_end + 4) {
-                warn!("WAL entry claims {entry_len} bytes but the file is shorter; stopping scan");
-                break;
-            }
-
-            let mut entry_bytes = vec![0u8; entry_len as usize];
-            if let Err(err) = reader.read_exact(&mut entry_bytes) {
-                if err.kind() == ErrorKind::UnexpectedEof {
-                    break;
-                }
-                return Err(err).context("Failed to scan WAL entry body");
-            }
-
-            let entry = match bincode::serde::decode_from_slice::<WalEntry, _>(
-                &entry_bytes,
-                bincode::config::standard(),
-            ) {
-                Ok((entry, _)) => entry,
-                Err(_) => {
-                    warn!("Failed to deserialize WAL entry");
-                    break;
-                }
-            };
-            if !entry.verify_checksum() {
-                warn!("Corrupted WAL entry found, sequence: {}", entry.sequence);
-                break;
-            }
-
+        while let Some(entry) = Self::next_record(reader, &mut valid_end, file_len)? {
             last_sequence = entry.sequence;
-            valid_end += 4 + entry_len as u64;
         }
 
         Ok((last_sequence, valid_end))
+    }
+
+    /// Read the record at `at`, and move `at` behind it. `None` at the end of the file, and at
+    /// a record that is torn or damaged.
+    ///
+    /// Both the writer and replay walk the log with this, so that the writer overwrites
+    /// exactly what replay refuses to cross. If the two ever disagreed, records would land on
+    /// the far side of a wall replay never passes.
+    fn next_record<R: Read>(
+        reader: &mut R,
+        at: &mut u64,
+        file_len: u64,
+    ) -> Result<Option<WalEntry>> {
+        let mut entry_len_bytes = [0u8; 4];
+        if let Err(err) = reader.read_exact(&mut entry_len_bytes) {
+            if err.kind() == ErrorKind::UnexpectedEof {
+                return Ok(None);
+            }
+            return Err(err).context("Failed to read WAL entry length");
+        }
+        let entry_len = u32::from_le_bytes(entry_len_bytes);
+
+        // A corrupt length field must not turn into a multi-gigabyte allocation.
+        let Some(end) = record_end(*at, entry_len, file_len) else {
+            warn!(
+                "WAL entry claims {entry_len} bytes but the file is shorter; \
+                 treating the tail as truncated"
+            );
+            return Ok(None);
+        };
+
+        let mut entry_bytes = vec![0u8; entry_len as usize];
+        if let Err(err) = reader.read_exact(&mut entry_bytes) {
+            if err.kind() == ErrorKind::UnexpectedEof {
+                warn!("encountered truncated WAL entry (expected {entry_len} bytes)");
+                return Ok(None);
+            }
+            return Err(err).context("failed to read WAL entry");
+        }
+
+        let entry = match bincode::serde::decode_from_slice::<WalEntry, _>(
+            &entry_bytes,
+            bincode::config::standard(),
+        ) {
+            Ok((entry, _)) => entry,
+            Err(err) => {
+                warn!("undecodable WAL entry ({err}); treating the tail as truncated");
+                return Ok(None);
+            }
+        };
+        if !entry.verify_checksum() {
+            // The checksum covers the canonical encoding of `state_op`, so this
+            // also catches a format drift that happened to decode into a different
+            // op — not just bit rot.
+            warn!(
+                "WAL entry {} failed its checksum; treating the tail as truncated",
+                entry.sequence
+            );
+            return Ok(None);
+        }
+        *at = end;
+        Ok(Some(entry))
     }
 
     /// Write a state operation to the WAL
@@ -344,9 +366,7 @@ impl WriteAheadLog {
     /// A torn or corrupt tail is treated as truncation — warn and stop — rather than as
     /// a fatal error. WaveKV state is fully replicated, so the correct response to local
     /// persistence damage is to quarantine the damaged suffix and re-sync from peers,
-    /// never a permanent refusal to start (RFC 0001 section 3.10). `scan_valid_prefix`
-    /// stops on exactly the same conditions, so the writer truncates precisely what
-    /// replay refuses to cross.
+    /// never a permanent refusal to start (RFC 0001 section 3.10).
     pub fn read_all_ops(&self) -> Result<Vec<StateOp>> {
         let file = File::open(&self.file_path)?;
         let file_len = file.metadata()?.len();
@@ -363,67 +383,11 @@ impl WriteAheadLog {
         if !header.is_valid() {
             bail!("WAL header is invalid");
         }
-        let mut consumed = reader.stream_position()?;
+        let mut at = reader.stream_position()?;
 
         let mut entries = Vec::new();
-
-        loop {
-            let mut entry_len_bytes = [0u8; 4];
-            let entry_len = match reader.read_exact(&mut entry_len_bytes) {
-                Ok(_) => u32::from_le_bytes(entry_len_bytes),
-                Err(err) => {
-                    if err.kind() == ErrorKind::UnexpectedEof {
-                        break;
-                    }
-                    Err(err).context("Failed to read WAL entry length")?
-                }
-            };
-
-            consumed += 4;
-            // A corrupt length field must not turn into a multi-gigabyte allocation.
-            let remaining = file_len.saturating_sub(consumed);
-            if entry_len as u64 > remaining {
-                warn!(
-                    "WAL entry claims {entry_len} bytes but only {remaining} remain; \
-                     treating the tail as truncated and stopping replay"
-                );
-                break;
-            }
-
-            let mut entry_bytes = vec![0u8; entry_len as usize];
-            match reader.read_exact(&mut entry_bytes) {
-                Ok(_) => {}
-                Err(err) => {
-                    if err.kind() == ErrorKind::UnexpectedEof {
-                        warn!(
-                            "encountered truncated WAL entry (expected {entry_len} bytes); \
-                             stopping replay"
-                        );
-                        break;
-                    }
-                    Err(err).context("failed to read WAL entry")?;
-                }
-            }
-            consumed += entry_len as u64;
-
-            let wal_entry = match bincode::serde::decode_from_slice::<WalEntry, _>(
-                &entry_bytes,
-                bincode::config::standard(),
-            ) {
-                Ok((entry, _)) => entry,
-                Err(err) => {
-                    warn!("undecodable WAL entry ({err}); treating the tail as truncated");
-                    break;
-                }
-            };
-            if !wal_entry.verify_checksum() {
-                // The checksum covers the canonical encoding of `state_op`, so this
-                // also catches a format drift that happened to decode into a different
-                // op — not just bit rot.
-                warn!("WAL entry failed its checksum; treating the tail as truncated");
-                break;
-            }
-            entries.push(wal_entry.state_op);
+        while let Some(entry) = Self::next_record(&mut reader, &mut at, file_len)? {
+            entries.push(entry.state_op);
         }
 
         info!(
