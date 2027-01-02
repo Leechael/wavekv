@@ -1637,6 +1637,17 @@ mod persistence_tests {
             .collect()
     }
 
+    #[test]
+    fn a_collection_the_log_refused_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::new_with_persistence(1, vec![], dir.path()).unwrap();
+        node.write().delete("k".to_string()).unwrap();
+        // Break the log: appends fail from here.
+        node.write().wal.as_mut().unwrap().close().unwrap();
+        assert!(node.write().collect_tombstone_garbage().is_err());
+        assert_eq!(node.read().get_all_including_tombstones().len(), 1);
+    }
+
     /// A round the log refused must leave no trace in memory.
     ///
     /// Applying first and appending after looks recoverable — the round reports
