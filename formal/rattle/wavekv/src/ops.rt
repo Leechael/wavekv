@@ -25,7 +25,8 @@ impl CoreState {
 
     /// `execute` of a `StateOp::Set`
     pub fn execute_set(&mut self, entry: Entry)
-        ensures { (key : List ℕ) → specs.held self.new key ≡ specs.put (specs.held self.old) entry key }
+        ensures holds { (key : List ℕ) → specs.held self.new key ≡ specs.put (specs.held self.old) entry key }
+        ensures indexed { specs.paging.IsIndexed self.old.data self.old.origin_index → specs.paging.IsIndexed self.new.data self.new.origin_index }
     {
         self.set(entry)
     }

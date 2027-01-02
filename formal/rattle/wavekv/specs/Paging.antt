@@ -1,0 +1,111 @@
+-- What a peer is owed, and how a page is cut from it. For delta/scan.rs.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use ◌≡◌, ◌≢◌, ◌⊎◌, Bool, true, false, cond, ◌||◌, ◌&&◌, ltb, eqb, Option, None, Some, List, [], ◌∷◌, ◌++◌, length, ⊤
+from Rattle.core.specs.Traits.Cmp use Ordering, and_then, is_eq, list_cmp, nat_cmp
+pub from Rattle.std.specs.Collections.BTree use Each
+from Rattle.std.specs.Collections.BTree use has, keys, lookup
+use Rattle.std.specs.Collections.Hashed as Hashed
+from Rattle.wavekv.types use types-Entry as Entry, delta-Delta as Delta, delta-PageInfo as PageInfo
+
+-- An item of the origin index: (origin, seq, key).
+abbrev pub Slot : Type 0
+Slot = ℕ × ℕ × List ℕ
+
+abbrev pub slot_cmp : Slot → Slot → Ordering
+slot_cmp x y = and_then (nat_cmp x.0 y.0) (and_then (nat_cmp x.1 y.1) (list_cmp nat_cmp x.2 y.2))
+
+abbrev pub Data : Type 0
+Data = List (List ℕ × Entry)
+
+abbrev pub Index : Type 0
+Index = List (Slot × Unit {0})
+
+abbrev pub Acks : Type 0
+Acks = Hashed.Map ℕ ℕ
+
+abbrev pub slots : Index → List Slot
+slots index = keys index
+
+-- Node ids and seqs are u32 and u64. Rattle doesn't say so for the items of a set.
+abbrev pub IsWord : Slot → Type 0
+IsWord slot = (slot.0 < 2 ^ 32) × (slot.1 < 2 ^ 64)
+
+-- Whether an item is that of the entry its key holds.
+abbrev pub is_slot_of : Option Entry → Slot → Bool
+is_slot_of None _ = false
+is_slot_of (Some entry) slot = is_eq (slot_cmp slot (entry.meta.node, entry.meta.seq, entry.key))
+
+-- The index has the items of the held entries, and no others. `set` of ops/apply.rs keeps this.
+abbrev pub IsIndexed : Data → Index → Type 0
+IsIndexed store index = (slot : Slot) → has (slot_cmp slot) index ≡ is_slot_of (lookup (list_cmp nat_cmp slot.2) store) slot
+
+abbrev pub ack_in : Acks → ℕ → ℕ
+ack_in acks origin = elim (Hashed.lookup acks (λ it. is_eq (nat_cmp origin it))) as (λ _. ℕ) [ None ↦ 0 | Some seq ↦ seq ]
+
+-- The cursor names an (origin, seq), and the next page starts after all items that have it.
+abbrev pub is_past : Option (ℕ × ℕ) → Slot → Bool
+is_past None _ = true
+is_past (Some cursor) slot = ltb cursor.0 slot.0 || (eqb cursor.0 slot.0 && ltb cursor.1 slot.1)
+
+abbrev pub keep : {A : Type 0} → (A → Bool) → List A → List A
+keep _ [] = []
+keep test (x ∷ rest) = cond (test x) (x ∷ keep test rest) (keep test rest)
+
+abbrev pub is_above : Acks → Slot → Bool
+is_above acks slot = ltb (ack_in acks slot.0) slot.1
+
+abbrev pub entries_of : Data → List Slot → List Entry
+entries_of _ [] = []
+entries_of store (slot ∷ rest) = elim (lookup (list_cmp nat_cmp slot.2) store) as (λ _. List Entry) [ None ↦ entries_of store rest | Some entry ↦ entry ∷ entries_of store rest ]
+
+-- `owed` of formal/WavekvFormal/Delta.lean: what is above the acks, in the order of the index. Of this, a
+-- request with a cursor asks for what comes after it.
+abbrev pub owed : Data → Index → Acks → Option (ℕ × ℕ) → List Entry
+owed store index acks cursor = entries_of store (keep (is_above acks) (keep (is_past cursor) (slots index)))
+
+-- The same, for one entry.
+abbrev pub IsDue : Data → Acks → Entry → Type 0
+IsDue store acks entry = (lookup (list_cmp nat_cmp entry.key) store ≡ Some entry) × (ack_in acks entry.meta.node < entry.meta.seq)
+
+abbrev pub weight_of : Entry → ℕ
+weight_of entry = length entry.key + elim entry.value as (λ _. ℕ) [ None ↦ 0 | Some value ↦ length value ] + 32
+
+abbrev pub weight : List Entry → ℕ
+weight [] = 0
+weight (entry ∷ rest) = weight_of entry + weight rest
+
+abbrev pub seq_of : Entry → ℕ × ℕ
+seq_of entry = (entry.meta.node, entry.meta.seq)
+
+abbrev pub last_seq : Option (ℕ × ℕ) → List Entry → Option (ℕ × ℕ)
+last_seq before [] = before
+last_seq _ (entry ∷ rest) = last_seq (Some (seq_of entry)) rest
+
+-- Whether a page may end before `entry`: it has one already, and the last one is not of the same seq.
+abbrev pub may_end : Option (ℕ × ℕ) → Entry → Type 0
+may_end before entry = (last : ℕ × ℕ) × (before ≡ Some last) × (last ≢ seq_of entry)
+
+-- No entry goes over a limit, except the first one, and those that have the seq of the one before.
+abbrev pub IsWithinFrom : (count bytes : ℕ) → Option (ℕ × ℕ) → (max_entries max_bytes : ℕ) → List Entry → Type 0
+IsWithinFrom _ _ _ _ _ [] = ⊤
+IsWithinFrom count bytes before max_entries max_bytes (entry ∷ rest) =
+    (may_end before entry → (count < max_entries) × (bytes + weight_of entry ≤ max_bytes))
+    × IsWithinFrom (count + 1) (bytes + weight_of entry) (Some (seq_of entry)) max_entries max_bytes rest
+
+abbrev pub IsWithin : (max_entries max_bytes : ℕ) → List Entry → Type 0
+IsWithin max_entries max_bytes entries = IsWithinFrom 0 0 None max_entries max_bytes entries
+
+-- A page that is not the final one stops at the last seq that it has, before an entry of another seq that
+-- would go over a limit.
+abbrev pub IsCut : (max_entries max_bytes : ℕ) → List Entry → PageInfo → List Entry → Type 0
+IsCut _ _ _ _ [] = ⊥
+IsCut max_entries max_bytes entries page (next ∷ _) =
+    (page.last ≡ false) × (last_seq None entries ≡ Some page.cursor) × (page.cursor ≢ seq_of next)
+    × ((max_entries ≤ length entries) ⊎ (max_bytes < weight entries + weight_of next))
+
+-- `computeDelta_spec` of Delta.lean: the page is the first part of `all`, and says whether that is everything.
+abbrev pub IsNext : (max_entries max_bytes : ℕ) → List Entry → Delta → Type 0
+IsNext max_entries max_bytes all delta =
+    (rest : List Entry) × (all ≡ delta.entries ++ rest)
+    × elim delta.page as (λ _. Type 0) [ None ↦ rest ≡ [] | Some page ↦ IsCut max_entries max_bytes delta.entries page rest ]

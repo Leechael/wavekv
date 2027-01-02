@@ -1,7 +1,7 @@
 /-!
 # Delta pagination
 
-Models `wavekv/src/delta.rs`: `compute_delta`, `PageInfo`, `Delta`, and the resume
+Models `wavekv/src/delta.rs` and `delta/scan.rs`: `compute_delta`, `PageInfo`, `Delta`, and the resume
 loop that `sync.rs` drives with `start_after = Some(page.cursor)`.
 
 The scan runs over `origin_index: BTreeSet<(NodeId, u64, String)>`, here a strictly
@@ -89,7 +89,7 @@ def after : Option IdxKey → IdxKey → Bool
   | none, _ => true
   | some c, k => klt c k
 
-/-- `delta.rs: compute_delta(data, origin_index, acks, start_after, max_entries, max_bytes)`. -/
+/-- `delta/scan.rs: compute_delta(data, origin_index, acks, start_after, max_entries, max_bytes)`. -/
 def computeDelta (idx : List IdxKey) (acks : Acks) (start : Option IdxKey) (b : Budget) :
     Delta :=
   scan acks b (idx.filter (after start)) [] 0 none

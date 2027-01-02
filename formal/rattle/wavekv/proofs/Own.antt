@@ -1,0 +1,213 @@
+-- The goals of `max_own_seq`.
+from RattleGenerated.Prelude use ThisTarget
+mod Own ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌≤◌, ◌^◌, suc
+from RattleGenerated.Prelude use ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr, Option, None, Some, List, Bool, true, false, eqb, ltb, not, [], ◌∷◌, ◌++◌, length, ⊤
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool, by_ordering
+from Rattle.core.specs.Sequences.Slice.Bound use Bound, Excluded, Included, Unbounded
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, list_cmp, nat_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, Each, has, keys, pick
+from Rattle.std.specs.Collections.KeyRanges use at_key, end_in, in_range
+from Rattle.wavekv.crate.needs use
+    ops-apply-impl-CoreState-max_own_seq-returns-clause-greatest-goal,
+    ops-apply-impl-CoreState-max_own_seq-returns-clause-held-goal
+from Rattle.wavekv.crate.proofs.Paging use Above, Climbs, above_keys, climbs, climbs_after, find_item, has_item, keep_joined, kept_in, text_first
+from Rattle.wavekv.specs.Paging use Index, IsWord, Slot, keep, slot_cmp, slots
+from native.List use take
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
+
+mod _ (id : ℕ) where
+  abbrev is_own : Slot → Bool
+  is_own slot = eqb slot.0 id
+
+  abbrev ends_before : Bound Slot → Slot → Bool
+  ends_before (Included _) _ = false
+  ends_before (Excluded end) slot = pick (slot_cmp end slot) true true false
+  ends_before Unbounded _ = false
+
+  -- The end of the range is right behind this node's items.
+  abbrev IsEnd : Bound Slot → Type 0
+  IsEnd (Included _) = ⊥
+  IsEnd end = (slot : Slot) → IsWord slot → ends_before end slot ≡ ltb id slot.0
+
+  none_own : (index : Index) → Each (λ (slot : Slot). id < slot.0) (keys index) → keep is_own (keys index) ≡ []
+  none_own [] _ = refl
+  none_own (first ∷ rest) above = grind only (above.0, none_own rest above.1)
+
+  higher : (slot : Slot) (index : Index) → Above slot (keys index) → id < slot.0 → Each (λ (slot : Slot). id < slot.0) (keys index)
+  higher slot [] _ _ = tt
+  higher slot (first ∷ rest) above is = (grind only (above.0, is), higher slot rest above.1 is)
+
+  no_lower : (slot : Slot) (index : Index) → Above slot (keys index) → id ≤ slot.0 → Each (λ (slot : Slot). id ≤ slot.0) (keys index)
+  no_lower slot [] _ _ = tt
+  no_lower slot (first ∷ rest) above is = (grind only (above.0, is), no_lower slot rest above.1 is)
+
+  end_stops : (end : Bound Slot) → IsEnd end → (first : Slot × Unit {0}) (rest : Index) → ends_before end first.0 ≡ true
+      → end_in slot_cmp (first ∷ rest) end ≡ 0
+  end_stops (Included _) never first rest stops = absurd never
+  end_stops (Excluded end) is first rest stops =
+      by_ordering (slot_cmp end first.0) (λ it. grind only (it)) (λ it. grind only (it)) (λ it. absurd (grind only (it, stops)))
+  end_stops Unbounded is first rest stops = absurd (grind only (stops))
+
+  end_goes_on : (end : Bound Slot) → IsEnd end → (first : Slot × Unit {0}) (rest : Index) → ends_before end first.0 ≡ false
+      → end_in slot_cmp (first ∷ rest) end ≡ suc (end_in slot_cmp rest end)
+  end_goes_on (Included _) never first rest goes = absurd never
+  end_goes_on (Excluded end) is first rest goes =
+      by_ordering (slot_cmp end first.0) (λ it. absurd (grind only (it, goes))) (λ it. absurd (grind only (it, goes))) (λ it. grind only (it))
+  end_goes_on Unbounded is first rest goes = refl
+
+  ends_at : (end : Bound Slot) → IsEnd end → (slot : Slot) → IsWord slot → ends_before end slot ≡ ltb id slot.0
+  ends_at (Included _) never slot word = absurd never
+  ends_at (Excluded end) is slot word = is slot word
+  ends_at Unbounded is slot word = is slot word
+
+  taken : (end : Bound Slot) → IsEnd end → (index : Index) → Climbs (keys index) → Each IsWord (keys index)
+      → Each (λ (slot : Slot). id ≤ slot.0) (keys index) → keys (take (end_in slot_cmp index end) index) ≡ keep is_own (keys index)
+  taken end is [] _ _ _ = grind
+  taken end is (first ∷ rest) climbs words from_id =
+      let at = ends_at end is first.0 words.0 in
+      by_bool (ltb id first.0.0)
+        (λ after. grind only (after, end_stops end is first rest (at ∙ after), none_own rest (higher first.0 rest climbs.0 (grind only (after)))))
+        (λ own. grind only (own, from_id.0, end_goes_on end is first rest (at ∙ own), taken end is rest climbs.1 words.1 from_id.1))
+
+  owned : (end : Bound Slot) → IsEnd end → (index : Index) → Climbs (keys index) → Each IsWord (keys index)
+      → keys (in_range slot_cmp index (Included (id, 0, [])) end) ≡ keep is_own (keys index)
+  owned end is [] _ _ = grind
+  owned end is (first ∷ rest) climbs words =
+      let at = ends_at end is first.0 words.0 in
+      let all = taken end is (first ∷ rest) climbs words in
+      let reached : slot_cmp (id, 0, []) first.0 ≢ Greater → id ≤ first.0.0 = λ before. grind only (before) in
+      by_ordering (slot_cmp (id, 0, []) first.0)
+        (λ it. grind only (it, all (reached (grind only (it)), no_lower first.0 rest climbs.0 (reached (grind only (it))))))
+        (λ it. grind only (it, all (reached (grind only (it)), no_lower first.0 rest climbs.0 (reached (grind only (it))))))
+        (λ it. let lower : first.0.0 < id = grind only (it, text_first first.0.2) in
+          grind only (it, lower, end_goes_on end is first rest (at ∙ grind only (lower)), owned end is rest climbs.1 words.1))
+
+abbrev last_of : List Slot → Option Slot
+last_of [] = None
+last_of (slot ∷ []) = Some slot
+last_of (_ ∷ next ∷ rest) = last_of (next ∷ rest)
+
+last_joined : (front : List Slot) (slot : Slot) (rest : List Slot) → last_of (front ++ slot ∷ rest) ≡ last_of (slot ∷ rest)
+last_joined [] slot rest = refl
+last_joined (_ ∷ []) slot rest = refl
+last_joined (_ ∷ next ∷ front) slot rest = last_joined (next ∷ front) slot rest
+
+-- The last one is the greatest.
+last_highest : (slot : Slot) (rest : List Slot) (last : Slot) → Above slot rest → last_of (slot ∷ rest) ≡ Some last
+    → (last ≡ slot) ⊎ (slot_cmp slot last ≡ Less)
+last_highest slot [] last _ is = inl (grind only (is))
+last_highest slot (next ∷ []) last above is = inr (grind only (is, above.0))
+last_highest slot (next ∷ other ∷ rest) last above is = grind only (last_highest slot (other ∷ rest) last above.1 is)
+
+each_kept : (test : Slot → Bool) (slot : Slot) (list : List Slot) → Above slot list → Above slot (keep test list)
+each_kept test slot [] _ = tt
+each_kept test slot (first ∷ rest) above =
+    by_bool (test first)
+      (λ is. subst (Above slot) (sym (kept_first is)) (above.0, each_kept test slot rest above.1))
+      (λ is. subst (Above slot) (sym (left_out is)) (each_kept test slot rest above.1))
+  where
+    kept_first : test first ≡ true → keep test (first ∷ rest) ≡ first ∷ keep test rest
+    kept_first is = grind only (is)
+    left_out : test first ≡ false → keep test (first ∷ rest) ≡ keep test rest
+    left_out is = grind only (is)
+
+-- What `next_back` gives on this node's items: one of them, and none has a higher seq.
+top_listed : (id : ℕ) (index : Index) → Ascends slot_cmp index → (new : List Slot) (last : Slot) → keep (is_own id) (slots index) ≡ new ++ [ last ]
+    → (last.0 ≡ id) × (has (slot_cmp last) index ≡ true)
+top_listed id index ascends new last is =
+    let found = kept_in (is_own id) (slots index) new last [] is in
+    (grind only (found.0), has_item index found.1 last found.2 ascends found.3)
+
+top_highest : (id : ℕ) (index : Index) → Ascends slot_cmp index → (new : List Slot) (last : Slot) → keep (is_own id) (slots index) ≡ new ++ [ last ]
+    → (slot : Slot) → has (slot_cmp slot) index ≡ true → slot.0 ≡ id → slot.1 ≤ last.1
+top_highest id index ascends new last is slot listed own =
+    let at = find_item index slot listed in
+    let owns : keep (is_own id) (slots index) ≡ keep (is_own id) at.0 ++ slot ∷ keep (is_own id) at.1 =
+      ap (keep (is_own id)) at.2 ∙ keep_joined (is_own id) at.0 (slot ∷ at.1) ∙ grind only (own) in
+    let ends : last_of (slot ∷ keep (is_own id) at.1) ≡ Some last =
+      sym (last_joined (keep (is_own id) at.0) slot (keep (is_own id) at.1)) ∙ ap last_of (sym owns ∙ is) ∙ last_joined new last [] in
+    let above = each_kept (is_own id) slot at.1 (climbs_after at.0 slot at.1 (subst Climbs at.2 (climbs index ascends))) in
+    grind only (last_highest slot (keep (is_own id) at.1) last above ends, own, (top_listed id index ascends new last is).0)
+
+some_own : (id : ℕ) (index : Index) → keep (is_own id) (slots index) ≡ [] → (slot : Slot) → has (slot_cmp slot) index ≡ true → slot.0 ≢ id
+some_own id index none slot listed own =
+    let at = find_item index slot listed in
+    let owns : keep (is_own id) (slots index) ≡ keep (is_own id) at.0 ++ slot ∷ keep (is_own id) at.1 =
+      ap (keep (is_own id)) at.2 ∙ keep_joined (is_own id) at.0 (slot ∷ at.1) ∙ grind only (own) in
+    grind (owns, none)
+
+mod _ {cmp : Slot → Slot → Ordering} (index : Index) (ascends : Ascends cmp index) (same : (x y : Slot) → cmp x y ≡ slot_cmp x y) where
+  is_it : cmp ≡ slot_cmp
+  is_it = fun_ext λ x. fun_ext λ y. same x y
+
+  ascends_so : Ascends slot_cmp index
+  ascends_so = subst (λ (order : Slot → Slot → Ordering). Ascends order index) is_it ascends
+
+  ranged : (id : ℕ) (end : Bound Slot) → IsEnd id end → Each IsWord (slots index)
+      → keys (in_range cmp index (Included (id, 0, [])) end) ≡ keep (is_own id) (slots index)
+  ranged id end is words =
+      ap (λ (order : Slot → Slot → Ordering). keys (in_range order index (Included (id, 0, [])) end)) is_it
+        ∙ owned id end is index (climbs index ascends_so) words
+
+  ranged_to : (id : ℕ) (start : Slot) (given end : Bound Slot) → start ≡ (id, 0, []) → given ≡ end → at_key (λ (it : Slot). it) end ≡ end
+      → IsEnd id end → Each IsWord (slots index)
+      → keys (in_range cmp index (Included start) (at_key (λ (it : Slot). it) given)) ≡ keep (is_own id) (slots index)
+  ranged_to id start given end start_is given_is as_it_is is words =
+      ap (λ it. keys (in_range cmp index (Included it) (at_key (λ (it : Slot). it) given))) start_is
+        ∙ ap (λ it. keys (in_range cmp index (Included (id, 0, [])) it)) (ap (at_key (λ (it : Slot). it)) given_is ∙ as_it_is)
+        ∙ ranged id end is words
+
+next_node : (id next : ℕ) (slot : Slot) → next ≡ id + 1 → ends_before id (Excluded (next, 0, [])) slot ≡ ltb id slot.0
+next_node id next slot is = grind only (is, text_first slot.2)
+
+by_found : {A P : Type 0} (found : Option A) → (found ≡ None → P) → ((it : A) → found ≡ Some it → P) → P
+by_found None none _ = none refl
+by_found (Some it) _ some = some it refl
+
+mod _ {𝓁} where
+  pub ops-apply-impl-CoreState-max_own_seq-returns-clause-greatest : ops-apply-impl-CoreState-max_own_seq-returns-clause-greatest-goal {𝓁}
+  ops-apply-impl-CoreState-max_own_seq-returns-clause-greatest known slot listed is_own_slot =
+      let index = known.args.self.now.origin_index in
+      let id = known.args.self.now.id in
+      let valid = known.range.ensures.valid.ascends in
+      let asc = ascends_so index valid (λ x y. grind) in
+      let own : known.range.result ≡ keep (is_own id) (slots index) =
+        elim known.match-checked_add.branch [
+          inl way ↦
+            known.range.ensures.all ∙ ranged_to index valid (λ x y. grind) id _ known.match-checked_add.end
+              (Excluded (way.in-Some.field-0, 0, [])) (grind only (known.new.ensures.value))
+              (way.end-is ∙ grind only (way.new-in-Some.ensures.value)) refl
+              (λ slot _. next_node id way.in-Some.field-0 slot (grind only (known.checked_add.ensures.value, way.in-Some.is))) known.requires.words
+        | inr way ↦
+            known.range.ensures.all ∙ ranged_to index valid (λ x y. grind) id _ known.match-checked_add.end
+              Unbounded (grind only (known.new.ensures.value)) way.end-is refl
+              (λ slot word. grind only (word, known.checked_add.ensures.value, way.in-None.is)) known.requires.words ] in
+      by_found known.next_back.result
+        (λ none. absurd (some_own id index (grind only (own, none, known.next_back.ensures.value)) slot listed is_own_slot))
+        (λ last some. grind only (some, known.map.ensures.value, known.unwrap_or.ensures.chooses,
+          top_highest id index asc known.borrow-next_back.new last.now (grind only (own, some, known.next_back.ensures.value)) slot listed is_own_slot))
+
+  pub ops-apply-impl-CoreState-max_own_seq-returns-clause-held : ops-apply-impl-CoreState-max_own_seq-returns-clause-held-goal {𝓁}
+  ops-apply-impl-CoreState-max_own_seq-returns-clause-held known =
+      let index = known.args.self.now.origin_index in
+      let id = known.args.self.now.id in
+      let valid = known.range.ensures.valid.ascends in
+      let asc = ascends_so index valid (λ x y. grind) in
+      let own : known.range.result ≡ keep (is_own id) (slots index) =
+        elim known.match-checked_add.branch [
+          inl way ↦
+            known.range.ensures.all ∙ ranged_to index valid (λ x y. grind) id _ known.match-checked_add.end
+              (Excluded (way.in-Some.field-0, 0, [])) (grind only (known.new.ensures.value))
+              (way.end-is ∙ grind only (way.new-in-Some.ensures.value)) refl
+              (λ slot _. next_node id way.in-Some.field-0 slot (grind only (known.checked_add.ensures.value, way.in-Some.is))) known.requires.words
+        | inr way ↦
+            known.range.ensures.all ∙ ranged_to index valid (λ x y. grind) id _ known.match-checked_add.end
+              Unbounded (grind only (known.new.ensures.value)) way.end-is refl
+              (λ slot word. grind only (word, known.checked_add.ensures.value, way.in-None.is)) known.requires.words ] in
+      by_found known.next_back.result
+        (λ none. inl (grind only (none, known.map.ensures.value, known.unwrap_or.ensures.chooses)))
+        (λ last some.
+          let top = top_listed id index asc known.borrow-next_back.new last.now (grind only (own, some, known.next_back.ensures.value)) in
+          inr (last.now.2, grind only (top.0, top.1, some, known.map.ensures.value, known.unwrap_or.ensures.chooses)))

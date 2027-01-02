@@ -19,3 +19,7 @@
     ensures raises { seq < 2 ^ 64 - 1 → specs.ack self.new origin ≡ max (specs.ack self.old origin) seq }
     ensures others { (other : ℕ) → other ≢ origin → specs.ack self.new other ≡ specs.ack self.old other }
     ensures rest { specs.SameButAcks self.old self.new }
+@pub fn max_own_seq(&self) -> u64
+    requires words { specs.paging.Each specs.paging.IsWord (specs.paging.slots self.now.origin_index) }
+    ensures greatest { (slot : specs.Slot) → specs.listed self.now slot ≡ true → slot.0 ≡ self.now.id → slot.1 ≤ result }
+    ensures held { (result ≡ 0) ⊎ ((key : List ℕ) × (specs.listed self.now (self.now.id, result, key) ≡ true)) }

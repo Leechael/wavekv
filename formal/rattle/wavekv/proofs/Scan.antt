@@ -1,0 +1,359 @@
+-- The goals of `compute_delta`.
+from RattleGenerated.Prelude use ThisTarget
+mod Scan ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr, Option, None, ⊤, Some, List, true, false, [], ◌∷◌, ◌++◌, length
+from Rattle.core.specs.Lemmas.Traits.Hash use default_hasher
+from Rattle.core.specs.Sequences.Slice.Bound use Included, Unbounded
+from Rattle.core.specs.Traits.Clone use Equal, all_equal, same
+from Rattle.core.specs.Traits.Cmp use Ordering, list_cmp, nat_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, Each, has, keys, lookup
+from Rattle.std.specs.Collections.KeyRanges use in_range
+from Rattle.wavekv.types use types-Entry as Entry
+from Rattle.wavekv.crate.needs use
+    delta-scan-compute_delta-returns-in-None-clause-next-goal,
+    delta-scan-compute_delta-loop-scan-init-goal,
+    delta-scan-compute_delta-returns-in-None-2-clause-next-goal,
+    delta-scan-compute_delta-loop-scan-preserved-goal,
+    delta-scan-compute_delta-loop-scan-smaller-goal,
+    delta-scan-compute_delta-debug_assert!abort-else-allowed-goal,
+    delta-scan-compute_delta-entry_weight-weight-requires-clause-fits-goal,
+    delta-scan-compute_delta-overflow_add-bytes-goal,
+    delta-scan-compute_delta-returns-then-bytes-max_bytes-clause-next-goal,
+    delta-scan-compute_delta-overflow_add-bytes-2-goal,
+    delta-scan-compute_delta-loop-scan-preserved-3-goal
+from Rattle.wavekv.crate.proofs.Paging use
+    Climbs, climbs, climbs_after, entry_found, from_start, has_item, keep_from, last_pushed, lighter, passed, past_next, past_none,
+    past_nothing, past_origin, range_from, shorter, split_at, still_owed, weight_joined, within_pushed, words_after
+from Rattle.wavekv.specs.Paging use
+    IsWithin,     Acks, Data, Index, IsIndexed, IsWord, Slot, ack_in, entries_of, is_above, is_past, keep, last_seq, may_end, owed, seq_of, slot_cmp, slots, weight,
+    weight_of
+from std.List use append_assoc
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
+
+-- The order that the index's tuples derive is `slot_cmp`.
+mod _ {cmp : Slot → Slot → Ordering} (index : Index) (ascends : Ascends cmp index) (same : (x y : Slot) → cmp x y ≡ slot_cmp x y) where
+  is_it : cmp ≡ slot_cmp
+  is_it = fun_ext λ x. fun_ext λ y. same x y
+
+  ascends_so : Ascends slot_cmp index
+  ascends_so = subst (λ (order : Slot → Slot → Ordering). Ascends order index) is_it ascends
+
+  ranged : (start : Slot) → keys (in_range cmp index (Included start) Unbounded) ≡ from_start slot_cmp start (slots index)
+  ranged start = range_from cmp start index ∙ ap (λ (order : Slot → Slot → Ordering). from_start order start (slots index)) is_it
+
+-- The start that the code makes from a cursor: the next seq, or the next origin if there is none.
+begins : (index : Index) (words : Each IsWord (slots index)) → Ascends slot_cmp index → (origin seq : ℕ) (start : Slot)
+    → (start ≡ (origin, seq + 1, [])) ⊎ ((seq + 1 < 2 ^ 64 → ⊥) × (start ≡ (origin + 1, 0, [])))
+    → keep (is_past (Some (origin, seq))) (slots index) ≡ from_start slot_cmp start (slots index)
+begins index words ascends origin seq start (inl is) =
+    subst (λ it. keep (is_past (Some (origin, seq))) (slots index) ≡ from_start slot_cmp it (slots index)) (sym is)
+      (keep_from (is_past (Some (origin, seq))) (origin, seq + 1, []) (past_next origin seq) (slots index) (climbs index ascends) words)
+begins index words ascends origin seq start (inr (full, is)) =
+    subst (λ it. keep (is_past (Some (origin, seq))) (slots index) ≡ from_start slot_cmp it (slots index)) (sym is)
+      (keep_from (is_past (Some (origin, seq))) (origin + 1, 0, []) (past_origin origin seq full) (slots index) (climbs index ascends) words)
+
+mod _ (store : Data) (index : Index) (acks : Acks) (ascends : Ascends slot_cmp index) (words : Each IsWord (slots index))
+    (front : List Slot) (item : Slot) (rest : List Slot) (is : slots index ≡ front ++ item ∷ rest) where
+  climbing : Climbs (front ++ item ∷ rest)
+  climbing = subst Climbs is (climbs index ascends)
+
+  words_left : Each IsWord rest
+  words_left = (words_after front (item ∷ rest) (subst (Each IsWord) is words)).1
+
+  is_held : has (slot_cmp item) index ≡ true
+  is_held = has_item index front item rest ascends is
+
+  sends : (entry : Entry) → lookup (list_cmp nat_cmp item.2) store ≡ Some entry → ack_in acks item.0 < item.1
+      → entries_of store (keep (is_above acks) (item ∷ rest)) ≡ entry ∷ entries_of store (keep (is_above acks) rest)
+  sends entry found uncovered = grind only (found, uncovered)
+
+  mod _ (covered : item.1 ≤ ack_in acks item.0) (scan : List Slot)
+      (jumps : keep (is_past (Some (item.0, ack_in acks item.0))) (slots index) ≡ scan) where
+    lands : scan ≡ keep (is_past (Some (item.0, ack_in acks item.0))) rest
+    lands = sym jumps ∙ ap (keep (is_past (Some (item.0, ack_in acks item.0)))) is
+        ∙ passed front item rest (ack_in acks item.0) climbing covered
+
+    still : keep (is_above acks) scan ≡ keep (is_above acks) (item ∷ rest)
+    still = ap (keep (is_above acks)) lands ∙ still_owed acks item rest (climbs_after front item rest climbing) ∙ grind only (covered)
+
+    less : length scan < length (item ∷ rest)
+    less = grind only (lands, shorter (is_past (Some (item.0, ack_in acks item.0))) rest)
+
+-- The next entry still fits into a `usize`.
+room : (store : Data) (index : Index) (acks : Acks) (cursor : Option (ℕ × ℕ)) (entries : List Entry) (entry : Entry) (rest : List Entry)
+    → owed store index acks cursor ≡ entries ++ entry ∷ rest
+    → weight (entries_of store (slots index)) < 2 ^ 64
+    → weight entries + weight_of entry < 2 ^ 64
+room store index acks cursor entries entry rest is fits =
+    grind only (ap weight is, weight_joined entries (entry ∷ rest), fits, lighter store (is_above acks) (keep (is_past cursor) (slots index)),
+      lighter store (is_past cursor) (slots index))
+
+by_last : (last : Option (ℕ × ℕ)) (seq : ℕ × ℕ) → last ≢ None → last ≢ Some seq → (it : ℕ × ℕ) × (last ≡ Some it) × (it ≢ seq)
+by_last None seq some _ = absurd (some refl)
+by_last (Some it) seq _ other = (it, refl, λ is. other (ap Some is))
+
+pub delta-scan-compute_delta-returns-in-None-clause-next {𝓁} : delta-scan-compute_delta-returns-in-None-clause-next-goal {𝓁}
+delta-scan-compute_delta-returns-in-None-clause-next known =
+    let cursor = known.in-Some.field-0 in
+    let none = past_nothing cursor.0 cursor.1 (grind only (known.checked_add.ensures.value, known.in-None-checked_add.is))
+        (grind only (known.checked_add-in-None.ensures.value, known.in-None-checked_add-2.is))
+        (slots known.args.origin_index.now) known.requires.words in
+    ([], grind only (none, known.in-Some.is, known.new-entries.ensures.value), refl)
+
+pub delta-scan-compute_delta-loop-scan-init {𝓁} : delta-scan-compute_delta-loop-scan-init-goal {𝓁}
+delta-scan-compute_delta-loop-scan-init known =
+    let index = known.args.origin_index.now in
+    let start = known.match-start_after.start in
+    let valid = known.range-scan.ensures.valid.ascends in
+    let asc = ascends_so index valid (λ x y. grind) in
+    let scans : known.range-scan.result ≡ from_start slot_cmp start (slots index) =
+      known.range-scan.ensures.all ∙ ranged index valid (λ x y. grind) start in
+    let past : keep (is_past known.args.start_after) (slots index) ≡ known.range-scan.result =
+      elim known.match-start_after.branch [
+        inl way ↦
+          let kept = keep_from (is_past None) (0, 0, []) past_none (slots index) (climbs index asc) known.requires.words in
+          grind only (kept, scans, way.in-None.is, way.start-is, way.new.ensures.value)
+      | inr way ↦
+          let cursor = way.in-Some.field-0 in
+          let kept = begins index known.requires.words asc cursor.0 cursor.1 start
+              (elim way.match-checked_add.branch [
+                inl next ↦ inl (grind only (way.start-is, next.start-is, next.new-in-Some.ensures.value, way.checked_add.ensures.value,
+                  next.in-Some-checked_add.is))
+              | inr next ↦ inr (grind only (way.checked_add.ensures.value, next.in-None-checked_add.is),
+                  grind only (way.start-is, next.start-is, next.new-in-Some-2.ensures.value, next.checked_add-in-None.ensures.value,
+                    next.in-Some-checked_add-2.is)) ]) in
+          grind only (kept, scans, way.in-Some.is) ] in
+    let front = split_at slot_cmp start (slots index) in
+    let none = known.new-entries.ensures.value in
+    ((front.0, grind only (front.1, scans)), grind only (past, none), grind only (none), grind only (none),
+      subst (IsWithin known.args.max_entries known.args.max_bytes) (sym none) tt)
+
+pub delta-scan-compute_delta-returns-in-None-2-clause-next {𝓁} : delta-scan-compute_delta-returns-in-None-2-clause-next-goal {𝓁}
+delta-scan-compute_delta-returns-in-None-2-clause-next known =
+    let index = known.args.origin_index.now in
+    let item = known.in-Some-next.field-0.now in
+    let rest = known.borrow-next.new in
+    let inv = known.loop-scan.invariant in
+    let is : slots index ≡ (inv.0).0 ++ item ∷ rest = grind only ((inv.0).1, known.next-origin.ensures.value, known.in-Some-next.is) in
+    let ack : ack_in known.args.acks.now item.0 ≡ known.unwrap_or-ack.result =
+      grind only (known.get.ensures.value default_hasher, known.copied.ensures.value, known.unwrap_or-ack.ensures.chooses) in
+    let covered : item.1 ≤ ack_in known.args.acks.now item.0 = grind only (ack, known.if-seq-ack.is) in
+    let none = past_nothing item.0 (ack_in known.args.acks.now item.0)
+        (grind only (ack, known.checked_add-then-seq-ack.ensures.value, known.in-None-checked_add-3.is))
+        (grind only (known.checked_add-in-None-2.ensures.value, known.in-None-checked_add-4.is)) (slots index) known.requires.words in
+    let asc = ascends_so index known.range-scan.ensures.valid.ascends (λ x y. grind) in
+    let owes = still known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is covered [] none in
+    ([], grind only (inv.1, owes, known.next-origin.ensures.value, known.in-Some-next.is), refl)
+
+mod _ {𝓁} where
+  pub delta-scan-compute_delta-loop-scan-preserved : delta-scan-compute_delta-loop-scan-preserved-goal {𝓁}
+  delta-scan-compute_delta-loop-scan-preserved known =
+      let index = known.args.origin_index.now in
+      let item = known.in-Some-next.field-0.now in
+      let rest = known.borrow-next.new in
+      let inv = known.loop-scan.invariant in
+      let is : slots index ≡ (inv.0).0 ++ item ∷ rest = grind only ((inv.0).1, known.next-origin.ensures.value, known.in-Some-next.is) in
+      let ack : ack_in known.args.acks.now item.0 ≡ known.unwrap_or-ack.result =
+        grind only (known.get.ensures.value default_hasher, known.copied.ensures.value, known.unwrap_or-ack.ensures.chooses) in
+      let scan = known.range-scan-then-seq-ack.result in
+      let start = known.match-checked_add-then-seq-ack.next in
+      let covered : item.1 ≤ ack_in known.args.acks.now item.0 = grind only (ack, known.if-seq-ack.is) in
+      let valid = known.range-scan-then-seq-ack.ensures.valid.ascends in
+      let asc = ascends_so index valid (λ x y. grind) in
+      let scans : scan ≡ from_start slot_cmp start (slots index) =
+        known.range-scan-then-seq-ack.ensures.all ∙ ranged index valid (λ x y. grind) start in
+      let jumps = begins index known.requires.words asc item.0 (ack_in known.args.acks.now item.0) start
+          (elim known.match-checked_add-then-seq-ack.branch [
+            inl next ↦ inl (grind only (ack, next.next-is, next.new-in-Some-3.ensures.value, next.in-Some-checked_add-3.is,
+              known.checked_add-then-seq-ack.ensures.value))
+          | inr next ↦ inr (grind only (ack, known.checked_add-then-seq-ack.ensures.value, next.in-None-checked_add-3.is),
+              grind only (next.next-is, next.new-in-Some-4.ensures.value, next.in-Some-checked_add-4.is, next.checked_add-in-None-2.ensures.value)) ])
+          ∙ sym scans in
+      let owes = still known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is covered scan jumps in
+      let front = split_at slot_cmp start (slots index) in
+      ((front.0, grind only (front.1, scans)),
+        grind only (inv.1, owes, known.next-origin.ensures.value, known.in-Some-next.is), inv.2, inv.3, inv.4)
+
+  pub delta-scan-compute_delta-loop-scan-smaller : delta-scan-compute_delta-loop-scan-smaller-goal {𝓁}
+  delta-scan-compute_delta-loop-scan-smaller known =
+      let index = known.args.origin_index.now in
+      let item = known.in-Some-next.field-0.now in
+      let rest = known.borrow-next.new in
+      let inv = known.loop-scan.invariant in
+      let is : slots index ≡ (inv.0).0 ++ item ∷ rest = grind only ((inv.0).1, known.next-origin.ensures.value, known.in-Some-next.is) in
+      let ack : ack_in known.args.acks.now item.0 ≡ known.unwrap_or-ack.result =
+        grind only (known.get.ensures.value default_hasher, known.copied.ensures.value, known.unwrap_or-ack.ensures.chooses) in
+      let scan = known.range-scan-then-seq-ack.result in
+      let start = known.match-checked_add-then-seq-ack.next in
+      let covered : item.1 ≤ ack_in known.args.acks.now item.0 = grind only (ack, known.if-seq-ack.is) in
+      let valid = known.range-scan-then-seq-ack.ensures.valid.ascends in
+      let asc = ascends_so index valid (λ x y. grind) in
+      let scans : scan ≡ from_start slot_cmp start (slots index) =
+        known.range-scan-then-seq-ack.ensures.all ∙ ranged index valid (λ x y. grind) start in
+      let jumps = begins index known.requires.words asc item.0 (ack_in known.args.acks.now item.0) start
+          (elim known.match-checked_add-then-seq-ack.branch [
+            inl next ↦ inl (grind only (ack, next.next-is, next.new-in-Some-3.ensures.value, next.in-Some-checked_add-3.is,
+              known.checked_add-then-seq-ack.ensures.value))
+          | inr next ↦ inr (grind only (ack, known.checked_add-then-seq-ack.ensures.value, next.in-None-checked_add-3.is),
+              grind only (next.next-is, next.new-in-Some-4.ensures.value, next.in-Some-checked_add-4.is, next.checked_add-in-None-2.ensures.value)) ])
+          ∙ sym scans in
+      grind only (less known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is covered scan jumps,
+        known.next-origin.ensures.value, known.in-Some-next.is)
+
+  pub delta-scan-compute_delta-debug_assert!abort-else-allowed : delta-scan-compute_delta-debug_assert!abort-else-allowed-goal {𝓁}
+  delta-scan-compute_delta-debug_assert!abort-else-allowed known =
+      let index = known.args.origin_index.now in
+      let item = known.in-Some-next.field-0.now in
+      let rest = known.borrow-next.new in
+      let inv = known.loop-scan.invariant in
+      let is : slots index ≡ (inv.0).0 ++ item ∷ rest = grind only ((inv.0).1, known.next-origin.ensures.value, known.in-Some-next.is) in
+      let asc = ascends_so index known.range-scan.ensures.valid.ascends (λ x y. grind) in
+      let found = entry_found known.args.«data».now index item known.requires.indexed
+          (is_held known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is) in
+      absurd (grind only (found.1, known.get-entry.ensures.value, known.in-None-get.is))
+
+  pub delta-scan-compute_delta-entry_weight-weight-requires-clause-fits : delta-scan-compute_delta-entry_weight-weight-requires-clause-fits-goal {𝓁}
+  delta-scan-compute_delta-entry_weight-weight-requires-clause-fits known =
+      let index = known.args.origin_index.now in
+      let item = known.in-Some-next.field-0.now in
+      let rest = known.borrow-next.new in
+      let inv = known.loop-scan.invariant in
+      let is : slots index ≡ (inv.0).0 ++ item ∷ rest = grind only ((inv.0).1, known.next-origin.ensures.value, known.in-Some-next.is) in
+      let asc = ascends_so index known.range-scan.ensures.valid.ascends (λ x y. grind) in
+      let found = entry_found known.args.«data».now index item known.requires.indexed
+          (is_held known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is) in
+      let entry = known.in-Some-get.field-0.now in
+      let here : lookup (list_cmp nat_cmp item.2) known.args.«data».now ≡ Some entry =
+        grind only (known.get-entry.ensures.value, known.in-Some-get.is) in
+      let item_is : item ≡ (entry.meta.node, entry.meta.seq, entry.key) = grind only (found.1, found.2, here) in
+      let ack : ack_in known.args.acks.now item.0 ≡ known.unwrap_or-ack.result =
+        grind only (known.get.ensures.value default_hasher, known.copied.ensures.value, known.unwrap_or-ack.ensures.chooses) in
+      let left = entries_of known.args.«data».now (keep (is_above known.args.acks.now) rest) in
+      let sent : owed known.args.«data».now index known.args.acks.now known.args.start_after ≡ known.loop-scan.entries ++ entry ∷ left =
+        grind only (inv.1, known.next-origin.ensures.value, known.in-Some-next.is,
+          sends known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is entry here
+            (grind only (ack, known.if-seq-ack.is))) in
+      let fits = room known.args.«data».now index known.args.acks.now known.args.start_after known.loop-scan.entries entry left sent
+          known.requires.fits in
+      grind only (fits)
+
+  pub delta-scan-compute_delta-overflow_add-bytes : delta-scan-compute_delta-overflow_add-bytes-goal {𝓁}
+  delta-scan-compute_delta-overflow_add-bytes known =
+      let index = known.args.origin_index.now in
+      let item = known.in-Some-next.field-0.now in
+      let rest = known.borrow-next.new in
+      let inv = known.loop-scan.invariant in
+      let is : slots index ≡ (inv.0).0 ++ item ∷ rest = grind only ((inv.0).1, known.next-origin.ensures.value, known.in-Some-next.is) in
+      let asc = ascends_so index known.range-scan.ensures.valid.ascends (λ x y. grind) in
+      let found = entry_found known.args.«data».now index item known.requires.indexed
+          (is_held known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is) in
+      let entry = known.in-Some-get.field-0.now in
+      let here : lookup (list_cmp nat_cmp item.2) known.args.«data».now ≡ Some entry =
+        grind only (known.get-entry.ensures.value, known.in-Some-get.is) in
+      let item_is : item ≡ (entry.meta.node, entry.meta.seq, entry.key) = grind only (found.1, found.2, here) in
+      let ack : ack_in known.args.acks.now item.0 ≡ known.unwrap_or-ack.result =
+        grind only (known.get.ensures.value default_hasher, known.copied.ensures.value, known.unwrap_or-ack.ensures.chooses) in
+      let left = entries_of known.args.«data».now (keep (is_above known.args.acks.now) rest) in
+      let sent : owed known.args.«data».now index known.args.acks.now known.args.start_after ≡ known.loop-scan.entries ++ entry ∷ left =
+        grind only (inv.1, known.next-origin.ensures.value, known.in-Some-next.is,
+          sends known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is entry here
+            (grind only (ack, known.if-seq-ack.is))) in
+      let fits = room known.args.«data».now index known.args.acks.now known.args.start_after known.loop-scan.entries entry left sent
+          known.requires.fits in
+      grind only (fits, inv.3, known.entry_weight-weight.ensures.weight, known.wide_words.address_space)
+
+  pub delta-scan-compute_delta-overflow_add-bytes-2 : delta-scan-compute_delta-overflow_add-bytes-2-goal {𝓁}
+  delta-scan-compute_delta-overflow_add-bytes-2 known =
+      let index = known.args.origin_index.now in
+      let item = known.in-Some-next.field-0.now in
+      let rest = known.borrow-next.new in
+      let inv = known.loop-scan.invariant in
+      let is : slots index ≡ (inv.0).0 ++ item ∷ rest = grind only ((inv.0).1, known.next-origin.ensures.value, known.in-Some-next.is) in
+      let asc = ascends_so index known.range-scan.ensures.valid.ascends (λ x y. grind) in
+      let found = entry_found known.args.«data».now index item known.requires.indexed
+          (is_held known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is) in
+      let entry = known.in-Some-get.field-0.now in
+      let here : lookup (list_cmp nat_cmp item.2) known.args.«data».now ≡ Some entry =
+        grind only (known.get-entry.ensures.value, known.in-Some-get.is) in
+      let item_is : item ≡ (entry.meta.node, entry.meta.seq, entry.key) = grind only (found.1, found.2, here) in
+      let ack : ack_in known.args.acks.now item.0 ≡ known.unwrap_or-ack.result =
+        grind only (known.get.ensures.value default_hasher, known.copied.ensures.value, known.unwrap_or-ack.ensures.chooses) in
+      let left = entries_of known.args.«data».now (keep (is_above known.args.acks.now) rest) in
+      let sent : owed known.args.«data».now index known.args.acks.now known.args.start_after ≡ known.loop-scan.entries ++ entry ∷ left =
+        grind only (inv.1, known.next-origin.ensures.value, known.in-Some-next.is,
+          sends known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is entry here
+            (grind only (ack, known.if-seq-ack.is))) in
+      let fits = room known.args.«data».now index known.args.acks.now known.args.start_after known.loop-scan.entries entry left sent
+          known.requires.fits in
+      grind only (fits, inv.3, known.entry_weight-weight.ensures.weight, known.wide_words.address_space)
+
+  pub delta-scan-compute_delta-returns-then-bytes-max_bytes-clause-next : delta-scan-compute_delta-returns-then-bytes-max_bytes-clause-next-goal {𝓁}
+  delta-scan-compute_delta-returns-then-bytes-max_bytes-clause-next known =
+      let index = known.args.origin_index.now in
+      let item = known.in-Some-next.field-0.now in
+      let rest = known.borrow-next.new in
+      let inv = known.loop-scan.invariant in
+      let is : slots index ≡ (inv.0).0 ++ item ∷ rest = grind only ((inv.0).1, known.next-origin.ensures.value, known.in-Some-next.is) in
+      let asc = ascends_so index known.range-scan.ensures.valid.ascends (λ x y. grind) in
+      let found = entry_found known.args.«data».now index item known.requires.indexed
+          (is_held known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is) in
+      let entry = known.in-Some-get.field-0.now in
+      let here : lookup (list_cmp nat_cmp item.2) known.args.«data».now ≡ Some entry =
+        grind only (known.get-entry.ensures.value, known.in-Some-get.is) in
+      let item_is : item ≡ (entry.meta.node, entry.meta.seq, entry.key) = grind only (found.1, found.2, here) in
+      let ack : ack_in known.args.acks.now item.0 ≡ known.unwrap_or-ack.result =
+        grind only (known.get.ensures.value default_hasher, known.copied.ensures.value, known.unwrap_or-ack.ensures.chooses) in
+      let left = entries_of known.args.«data».now (keep (is_above known.args.acks.now) rest) in
+      let sent : owed known.args.«data».now index known.args.acks.now known.args.start_after ≡ known.loop-scan.entries ++ entry ∷ left =
+        grind only (inv.1, known.next-origin.ensures.value, known.in-Some-next.is,
+          sends known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is entry here
+            (grind only (ack, known.if-seq-ack.is))) in
+      let other : (last : ℕ × ℕ) × (known.loop-scan.last_included ≡ Some last) × (last ≢ seq_of entry) =
+        by_last known.loop-scan.last_included (seq_of entry)
+          (λ is. grind only (is, known.is_some_and.ensures.value, known.if-is_some_and.is))
+          (λ is. grind only (is, item_is, known.is_some_and.ensures.value, known.if-is_some_and.is)) in
+      let cursor : known.unwrap_or.result ≡ other.0 = grind only (known.unwrap_or.ensures.chooses, other.1) in
+      (entry ∷ left, sent, (refl, grind only (inv.2, other.1, cursor), grind only (other.2, cursor),
+        elim known.after-if-len-max_entries.branch [
+          inl way ↦ inl (grind only (way.if-len-max_entries.is, known.len.ensures.value))
+        | inr way ↦ inr (grind only (way.if-bytes-max_bytes.is, inv.3, known.entry_weight-weight.ensures.weight)) ]))
+
+  pub delta-scan-compute_delta-loop-scan-preserved-3 : delta-scan-compute_delta-loop-scan-preserved-3-goal {𝓁}
+  delta-scan-compute_delta-loop-scan-preserved-3 known =
+      let index = known.args.origin_index.now in
+      let item = known.in-Some-next.field-0.now in
+      let rest = known.borrow-next.new in
+      let inv = known.loop-scan.invariant in
+      let is : slots index ≡ (inv.0).0 ++ item ∷ rest = grind only ((inv.0).1, known.next-origin.ensures.value, known.in-Some-next.is) in
+      let asc = ascends_so index known.range-scan.ensures.valid.ascends (λ x y. grind) in
+      let found = entry_found known.args.«data».now index item known.requires.indexed
+          (is_held known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is) in
+      let entry = known.in-Some-get.field-0.now in
+      let here : lookup (list_cmp nat_cmp item.2) known.args.«data».now ≡ Some entry =
+        grind only (known.get-entry.ensures.value, known.in-Some-get.is) in
+      let item_is : item ≡ (entry.meta.node, entry.meta.seq, entry.key) = grind only (found.1, found.2, here) in
+      let ack : ack_in known.args.acks.now item.0 ≡ known.unwrap_or-ack.result =
+        grind only (known.get.ensures.value default_hasher, known.copied.ensures.value, known.unwrap_or-ack.ensures.chooses) in
+      let left = entries_of known.args.«data».now (keep (is_above known.args.acks.now) rest) in
+      let sent : owed known.args.«data».now index known.args.acks.now known.args.start_after ≡ known.loop-scan.entries ++ entry ∷ left =
+        grind only (inv.1, known.next-origin.ensures.value, known.in-Some-next.is,
+          sends known.args.«data».now index known.args.acks.now asc known.requires.words (inv.0).0 item rest is entry here
+            (grind only (ack, known.if-seq-ack.is))) in
+      let most_entries = known.args.max_entries in
+      let most_bytes = known.args.max_bytes in
+      let added : known.borrow-push.new ≡ known.loop-scan.entries ++ [ entry ] =
+        grind only (known.push.ensures.value, known.clone.ensures.value, all_equal {A = ℕ} {R = Equal} same) in
+      let fits : may_end (last_seq None known.loop-scan.entries) entry
+          → (0 + length known.loop-scan.entries < most_entries) × (0 + weight known.loop-scan.entries + weight_of entry ≤ most_bytes) =
+        λ ends. elim known.not-then-is_some_and.branch [
+          inl way ↦ absurd (ends.2 (grind only (ends.1, inv.2, item_is, known.is_some_and.ensures.value, way.if-is_some_and.is)))
+        | inr way ↦ (grind only (way.if-len-max_entries.is, way.len.ensures.value),
+            grind only (way.if-bytes-max_bytes.is, inv.3, known.entry_weight-weight.ensures.weight)) ] in
+      (((inv.0).0 ++ [ item ], grind only (is, append_assoc (inv.0).0 [ item ] rest)),
+        grind only (sent, added, append_assoc known.loop-scan.entries [ entry ] left),
+        grind only (added, last_pushed None known.loop-scan.entries entry, item_is),
+        grind only (added, inv.3, known.bytes.is, known.entry_weight-weight.ensures.weight, weight_joined known.loop-scan.entries [ entry ]),
+        subst (IsWithin most_entries most_bytes) (sym added)
+          (within_pushed most_entries most_bytes 0 0 None known.loop-scan.entries entry inv.4 fits))

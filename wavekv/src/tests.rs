@@ -2821,3 +2821,79 @@ async fn a_local_write_beats_a_merged_entry_stamped_ahead_of_local_time() {
         }
     }
 }
+
+/// A round has to ask from the cursor of each page until nothing is left. The responder has to
+/// send a page as it was cut, also where it is over the limit to keep entries of one seq together.
+#[tokio::test]
+async fn a_round_of_several_pages_leaves_nothing_out() {
+    use crate::admission::NodeConfig;
+    use crate::sync::{SyncEnvelope, SyncMessage, SyncResponse};
+    use std::sync::Mutex;
+
+    /// A `DirectLink` that notes the cursor of each request.
+    #[derive(Clone)]
+    struct Recording {
+        link: DirectLink,
+        cursors: Arc<Mutex<Vec<Option<(NodeId, u64)>>>>,
+    }
+
+    impl crate::sync::ExchangeInterface for Recording {
+        fn uuid(&self) -> Vec<u8> {
+            self.link.uuid()
+        }
+
+        async fn sync_to(
+            &self,
+            node: &Node,
+            peer: NodeId,
+            msg: SyncMessage,
+        ) -> anyhow::Result<SyncResponse> {
+            self.link.sync_to(node, peer, msg).await
+        }
+
+        async fn sync_v2_to(
+            &self,
+            node: &Node,
+            peer: NodeId,
+            env: SyncEnvelope,
+        ) -> anyhow::Result<Option<SyncEnvelope>> {
+            self.cursors.lock().unwrap().push(env.resume_from);
+            self.link.sync_v2_to(node, peer, env).await
+        }
+    }
+
+    let config = NodeConfig {
+        max_delta_entries: 2,
+        ..Default::default()
+    };
+    let full = Node::with_config(2, vec![1], config);
+    // Two keys share seq 2, so the first page has three entries.
+    for (at, seq) in [1, 2, 2, 3, 4, 5, 6].into_iter().enumerate() {
+        let entry = Entry::new_put(Metadata::new(3, seq, 1000), format!("k{at}"), vec![]);
+        assert!(full.write().sync(entry).unwrap());
+    }
+    let empty = Node::new(1, vec![2]);
+    let app = Recording {
+        link: DirectLink {
+            me: 1,
+            target: PeerEndpoint {
+                manager: Arc::new(SyncManager::new(full.clone(), Answering(2))),
+                node: full.clone(),
+            },
+        },
+        cursors: Arc::default(),
+    };
+    let cursors = app.cursors.clone();
+    SyncManager::new(empty.clone(), app)
+        .bootstrap()
+        .await
+        .unwrap();
+
+    for at in 0..7 {
+        let key = format!("k{at}");
+        assert!(empty.read().get(&key).is_some(), "{key} is missing");
+    }
+    assert!(empty.state_digest() == full.state_digest());
+    let asked = cursors.lock().unwrap().clone();
+    assert_eq!(asked, [None, Some((3, 2)), Some((3, 4))]);
+}

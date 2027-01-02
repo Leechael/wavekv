@@ -18,7 +18,7 @@ impl PartialEq for Metadata {
 
 impl Eq for Metadata {}
 
-#[derive(Drop)]
+#[derive(Clone, Drop)]
 pub struct Entry {
     pub key: String,
     pub value: Option<Vec<u8>>,
