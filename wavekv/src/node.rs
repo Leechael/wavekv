@@ -343,6 +343,12 @@ impl NodeState {
         if self.wal_tail.is_some() {
             bail!("a snapshot is already in flight");
         }
+        // Until the log is cut, a start replays it over the snapshot. If a power loss took its
+        // unsynced end, that would bring back older values. A failure doesn't stop the snapshot,
+        // as a log that has no writer any more is only replaced by one.
+        if let Err(err) = self.sync_wal() {
+            warn!("failed to sync the WAL before a snapshot: {err:#}");
+        }
 
         let path = self.snapshot_path()?.to_path_buf();
         let encoded = rmp_serde::to_vec(&SnapshotFile::from_state(self))?;
@@ -1631,6 +1637,71 @@ mod persistence_tests {
             Some(b"1".as_ref()),
             "a write held by the window was lost when the snapshot rotated the log"
         );
+    }
+
+    /// A power loss after a snapshot is on disk and before the log is cut. What the log hasn't
+    /// synced is gone then, and the rest is replayed over the snapshot.
+    #[test]
+    fn a_power_loss_after_a_snapshot_brings_no_old_value_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("node_1.wal");
+        let config = deferred(Duration::from_secs(3600));
+        let node = Node::with_persistence_and_config(1, vec![], dir.path(), config).unwrap();
+        for key in ["changed", "deleted"] {
+            node.write().put(key.into(), b"old".to_vec()).unwrap();
+        }
+        node.sync_wal().unwrap();
+        let synced = fs::read(&log).unwrap();
+        node.write().put("changed".into(), b"new".to_vec()).unwrap();
+        node.write().delete("deleted".into()).unwrap();
+
+        let syncs = node.read().wal_sync_count();
+        let pending = node.write().begin_persist(false).unwrap().unwrap();
+        pending.write().unwrap();
+        let on_disk = if node.read().wal.as_ref().unwrap().has_unsynced_appends() {
+            synced
+        } else {
+            fs::read(&log).unwrap()
+        };
+
+        let after = tempfile::tempdir().unwrap();
+        fs::write(after.path().join("node_1.wal"), on_disk).unwrap();
+        fs::copy(
+            dir.path().join("node_1.snapshot"),
+            after.path().join("node_1.snapshot"),
+        )
+        .unwrap();
+        let reopened = Node::new_with_persistence(1, vec![], after.path()).unwrap();
+        assert_eq!(
+            reopened.read().get_all_including_tombstones(),
+            node.read().get_all_including_tombstones()
+        );
+        assert_eq!(node.read().wal_sync_count(), syncs + 1);
+
+        // The next snapshot has nothing to sync, as the new log is on disk already.
+        node.write().finish_persist(true).unwrap();
+        let syncs = node.read().wal_sync_count();
+        node.persist().unwrap();
+        assert_eq!(node.read().wal_sync_count(), syncs);
+    }
+
+    /// Only a snapshot repairs a log without a writer, so the sync must not stop it.
+    #[test]
+    fn a_log_that_cannot_be_synced_does_not_stop_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = deferred(Duration::from_secs(3600));
+        let node = Node::with_persistence_and_config(1, vec![], dir.path(), config).unwrap();
+        node.write().wal.as_mut().unwrap().close().unwrap();
+        // The append fails, and leaves the log with a sync that it can't do.
+        node.write().put("lost".into(), b"1".to_vec()).unwrap_err();
+        node.write().wal.as_mut().unwrap().owe_a_sync();
+        node.sync_wal().unwrap_err();
+
+        node.persist().unwrap();
+        node.write().put("after".into(), b"1".to_vec()).unwrap();
+        drop(node);
+        let reopened = Node::new_with_persistence(1, vec![], dir.path()).unwrap();
+        assert!(value_of(&reopened, "after").is_some());
     }
 
     fn envelope_from(peer: NodeId, count: u64) -> Vec<Entry> {

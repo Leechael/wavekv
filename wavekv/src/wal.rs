@@ -328,6 +328,11 @@ impl WriteAheadLog {
         self.unsynced
     }
 
+    #[cfg(test)]
+    pub(crate) fn owe_a_sync(&mut self) {
+        self.unsynced = true;
+    }
+
     /// How many times this log has been forced to disk since it was opened.
     ///
     /// Appends and closes only. A rotation ([`Self::replace_with_ops`]) forces
