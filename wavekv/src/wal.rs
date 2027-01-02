@@ -1,4 +1,8 @@
+mod record;
+
+use self::record::record_end;
 use crate::ops::StateOp;
+use crate::persist::{self, Log, Replacement, Saved};
 use crate::types::NodeId;
 use anyhow::{anyhow, bail, Context as _, Result};
 use fs_err::{self as fs, File, OpenOptions};
@@ -183,12 +187,8 @@ impl WriteAheadLog {
         Ok(header)
     }
 
-    /// Scan the record region and report the last intact sequence number together with
-    /// the byte offset at which the undamaged prefix ends.
-    ///
-    /// The stopping rules mirror `read_all_ops` exactly: whatever replay refuses to
-    /// cross is what the writer must overwrite. If the two ever disagreed, records
-    /// would land on the far side of a wall replay never passes.
+    /// Report the last intact sequence number together with the byte offset at which the
+    /// undamaged prefix ends. That is where replay stops, and the writer goes on from there.
     fn scan_valid_prefix<R: Read + Seek>(
         &self,
         reader: &mut R,
@@ -204,50 +204,73 @@ impl WriteAheadLog {
         reader.seek(SeekFrom::Current(header_len as i64))?;
         let mut valid_end = 4 + header_len;
 
-        loop {
-            let mut entry_len_bytes = [0u8; 4];
-            if let Err(err) = reader.read_exact(&mut entry_len_bytes) {
-                if err.kind() == ErrorKind::UnexpectedEof {
-                    break;
-                }
-                return Err(err).context("Failed to scan WAL entry length");
-            }
-            let entry_len = u32::from_le_bytes(entry_len_bytes);
-
-            // A corrupt length field must not turn into a multi-gigabyte allocation.
-            if entry_len as u64 > file_len.saturating_sub(valid_end + 4) {
-                warn!("WAL entry claims {entry_len} bytes but the file is shorter; stopping scan");
-                break;
-            }
-
-            let mut entry_bytes = vec![0u8; entry_len as usize];
-            if let Err(err) = reader.read_exact(&mut entry_bytes) {
-                if err.kind() == ErrorKind::UnexpectedEof {
-                    break;
-                }
-                return Err(err).context("Failed to scan WAL entry body");
-            }
-
-            let entry = match bincode::serde::decode_from_slice::<WalEntry, _>(
-                &entry_bytes,
-                bincode::config::standard(),
-            ) {
-                Ok((entry, _)) => entry,
-                Err(_) => {
-                    warn!("Failed to deserialize WAL entry");
-                    break;
-                }
-            };
-            if !entry.verify_checksum() {
-                warn!("Corrupted WAL entry found, sequence: {}", entry.sequence);
-                break;
-            }
-
+        while let Some(entry) = Self::next_record(reader, &mut valid_end, file_len)? {
             last_sequence = entry.sequence;
-            valid_end += 4 + entry_len as u64;
         }
 
         Ok((last_sequence, valid_end))
+    }
+
+    /// Read the record at `at`, and move `at` behind it. `None` at the end of the file, and at
+    /// a record that is torn or damaged.
+    ///
+    /// Both the writer and replay walk the log with this, so that the writer overwrites
+    /// exactly what replay refuses to cross. If the two ever disagreed, records would land on
+    /// the far side of a wall replay never passes.
+    fn next_record<R: Read>(
+        reader: &mut R,
+        at: &mut u64,
+        file_len: u64,
+    ) -> Result<Option<WalEntry>> {
+        let mut entry_len_bytes = [0u8; 4];
+        if let Err(err) = reader.read_exact(&mut entry_len_bytes) {
+            if err.kind() == ErrorKind::UnexpectedEof {
+                return Ok(None);
+            }
+            return Err(err).context("Failed to read WAL entry length");
+        }
+        let entry_len = u32::from_le_bytes(entry_len_bytes);
+
+        // A corrupt length field must not turn into a multi-gigabyte allocation.
+        let Some(end) = record_end(*at, entry_len, file_len) else {
+            warn!(
+                "WAL entry claims {entry_len} bytes but the file is shorter; \
+                 treating the tail as truncated"
+            );
+            return Ok(None);
+        };
+
+        let mut entry_bytes = vec![0u8; entry_len as usize];
+        if let Err(err) = reader.read_exact(&mut entry_bytes) {
+            if err.kind() == ErrorKind::UnexpectedEof {
+                warn!("encountered truncated WAL entry (expected {entry_len} bytes)");
+                return Ok(None);
+            }
+            return Err(err).context("failed to read WAL entry");
+        }
+
+        let entry = match bincode::serde::decode_from_slice::<WalEntry, _>(
+            &entry_bytes,
+            bincode::config::standard(),
+        ) {
+            Ok((entry, _)) => entry,
+            Err(err) => {
+                warn!("undecodable WAL entry ({err}); treating the tail as truncated");
+                return Ok(None);
+            }
+        };
+        if !entry.verify_checksum() {
+            // The checksum covers the canonical encoding of `state_op`, so this
+            // also catches a format drift that happened to decode into a different
+            // op — not just bit rot.
+            warn!(
+                "WAL entry {} failed its checksum; treating the tail as truncated",
+                entry.sequence
+            );
+            return Ok(None);
+        }
+        *at = end;
+        Ok(Some(entry))
     }
 
     /// Write a state operation to the WAL
@@ -344,9 +367,7 @@ impl WriteAheadLog {
     /// A torn or corrupt tail is treated as truncation — warn and stop — rather than as
     /// a fatal error. WaveKV state is fully replicated, so the correct response to local
     /// persistence damage is to quarantine the damaged suffix and re-sync from peers,
-    /// never a permanent refusal to start (RFC 0001 section 3.10). `scan_valid_prefix`
-    /// stops on exactly the same conditions, so the writer truncates precisely what
-    /// replay refuses to cross.
+    /// never a permanent refusal to start (RFC 0001 section 3.10).
     pub fn read_all_ops(&self) -> Result<Vec<StateOp>> {
         let file = File::open(&self.file_path)?;
         let file_len = file.metadata()?.len();
@@ -363,67 +384,11 @@ impl WriteAheadLog {
         if !header.is_valid() {
             bail!("WAL header is invalid");
         }
-        let mut consumed = reader.stream_position()?;
+        let mut at = reader.stream_position()?;
 
         let mut entries = Vec::new();
-
-        loop {
-            let mut entry_len_bytes = [0u8; 4];
-            let entry_len = match reader.read_exact(&mut entry_len_bytes) {
-                Ok(_) => u32::from_le_bytes(entry_len_bytes),
-                Err(err) => {
-                    if err.kind() == ErrorKind::UnexpectedEof {
-                        break;
-                    }
-                    Err(err).context("Failed to read WAL entry length")?
-                }
-            };
-
-            consumed += 4;
-            // A corrupt length field must not turn into a multi-gigabyte allocation.
-            let remaining = file_len.saturating_sub(consumed);
-            if entry_len as u64 > remaining {
-                warn!(
-                    "WAL entry claims {entry_len} bytes but only {remaining} remain; \
-                     treating the tail as truncated and stopping replay"
-                );
-                break;
-            }
-
-            let mut entry_bytes = vec![0u8; entry_len as usize];
-            match reader.read_exact(&mut entry_bytes) {
-                Ok(_) => {}
-                Err(err) => {
-                    if err.kind() == ErrorKind::UnexpectedEof {
-                        warn!(
-                            "encountered truncated WAL entry (expected {entry_len} bytes); \
-                             stopping replay"
-                        );
-                        break;
-                    }
-                    Err(err).context("failed to read WAL entry")?;
-                }
-            }
-            consumed += entry_len as u64;
-
-            let wal_entry = match bincode::serde::decode_from_slice::<WalEntry, _>(
-                &entry_bytes,
-                bincode::config::standard(),
-            ) {
-                Ok((entry, _)) => entry,
-                Err(err) => {
-                    warn!("undecodable WAL entry ({err}); treating the tail as truncated");
-                    break;
-                }
-            };
-            if !wal_entry.verify_checksum() {
-                // The checksum covers the canonical encoding of `state_op`, so this
-                // also catches a format drift that happened to decode into a different
-                // op — not just bit rot.
-                warn!("WAL entry failed its checksum; treating the tail as truncated");
-                break;
-            }
-            entries.push(wal_entry.state_op);
+        while let Some(entry) = Self::next_record(&mut reader, &mut at, file_len)? {
+            entries.push(entry.state_op);
         }
 
         info!(
@@ -470,31 +435,12 @@ impl WriteAheadLog {
     /// written and fsynced. This is used after snapshotting: an ENOSPC/EIO while
     /// preserving writes that raced the snapshot must not delete their old WAL copy.
     pub fn replace_with_ops(&mut self, ops: &[StateOp]) -> Result<()> {
-        let tmp_path = self.file_path.with_extension("wal.tmp");
-        if let Err(err) = fs::remove_file(&tmp_path) {
-            if err.kind() != ErrorKind::NotFound {
-                return Err(err.into());
-            }
-        }
-
-        let mut replacement = WriteAheadLog::new(&tmp_path, self.node_id)?;
-        if let Err(err) = replacement
-            .write_ops(ops)
-            .and_then(|()| replacement.close())
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-
-        self.close()?;
-        if let Err(err) = fs::rename(&tmp_path, &self.file_path) {
-            // The rename did not happen, so reopen the still-authoritative old WAL.
-            let _ = self.open_for_writing();
-            return Err(err.into());
-        }
-        if let Some(parent) = self.file_path.parent() {
-            File::open(parent)?.sync_all()?;
-        }
+        persist::replace(&mut NewLog {
+            tmp_path: self.file_path.with_extension("wal.tmp"),
+            replacement: None,
+            old: self,
+            ops,
+        })?;
 
         self.sequence = 0;
         self.open_for_writing()
@@ -502,6 +448,86 @@ impl WriteAheadLog {
 
     pub fn path(&self) -> &Path {
         &self.file_path
+    }
+}
+
+impl Log for WriteAheadLog {
+    type Error = anyhow::Error;
+
+    fn read(&self) -> Result<Vec<StateOp>> {
+        self.read_all_ops()
+    }
+
+    fn append(&mut self, ops: &[StateOp]) -> Result<()> {
+        self.append_ops(ops)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        WriteAheadLog::sync(self)
+    }
+
+    fn replace(&mut self, ops: &[StateOp], _saved: Saved) -> Result<()> {
+        self.replace_with_ops(ops)
+    }
+}
+
+/// The steps of [`WriteAheadLog::replace_with_ops`].
+struct NewLog<'a> {
+    old: &'a mut WriteAheadLog,
+    ops: &'a [StateOp],
+    tmp_path: PathBuf,
+    /// The log in the temporary file, until it is synced.
+    replacement: Option<WriteAheadLog>,
+}
+
+impl Replacement for NewLog<'_> {
+    type Error = anyhow::Error;
+
+    fn write(&mut self) -> Result<()> {
+        if let Err(err) = fs::remove_file(&self.tmp_path) {
+            if err.kind() != ErrorKind::NotFound {
+                return Err(err.into());
+            }
+        }
+        let mut replacement = WriteAheadLog::new(&self.tmp_path, self.old.node_id)?;
+        if let Err(err) = replacement.append_ops(self.ops) {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(err);
+        }
+        self.replacement = Some(replacement);
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        let mut replacement = self
+            .replacement
+            .take()
+            .ok_or_else(|| anyhow!("no new WAL to sync"))?;
+        if let Err(err) = replacement.close() {
+            let _ = fs::remove_file(&self.tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn set_aside(&mut self) -> Result<()> {
+        self.old.close()
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        if let Err(err) = fs::rename(&self.tmp_path, &self.old.file_path) {
+            // The rename did not happen, so reopen the still-authoritative old WAL.
+            let _ = self.old.open_for_writing();
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn settle(&mut self) -> Result<()> {
+        if let Some(parent) = self.old.file_path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
     }
 }
 
@@ -516,6 +542,7 @@ impl Drop for WriteAheadLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persist::crash::Watched;
     use crate::types::{Entry, Metadata};
 
     fn op(key: &str, seq: u64) -> StateOp {
@@ -665,5 +692,112 @@ mod tests {
             WriteAheadLog::new(&path, 1).is_err(),
             "a file without a valid WAL header must not be opened for appending"
         );
+    }
+
+    /// The ops of the log at `path`, in a form that can be compared.
+    fn ops_in(path: std::path::PathBuf) -> Vec<String> {
+        text(&WriteAheadLog::new(path, 1).unwrap().read_all_ops().unwrap())
+    }
+
+    fn text(ops: &[StateOp]) -> Vec<String> {
+        ops.iter().map(|op| format!("{op:?}")).collect()
+    }
+
+    /// Damage `bytes` of a log with three ops in every way that `damage` names, and ask for a
+    /// prefix of the ops: those in front of the damage, and nothing that was never written. What is
+    /// written after the recovery has to be there at the next start.
+    fn recovers_a_prefix(damage: impl Fn(&mut Vec<u8>, usize)) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node_1.wal");
+        let ops = [op("a", 1), op("b", 2), op("c", 3)];
+        // Where the header and each record end
+        let mut ends = Vec::new();
+        let mut wal = WriteAheadLog::new(&path, 1).unwrap();
+        ends.push(fs_err::metadata(&path).unwrap().len() as usize);
+        for op in &ops {
+            wal.write_op(op).unwrap();
+            ends.push(fs_err::metadata(&path).unwrap().len() as usize);
+        }
+        drop(wal);
+        let whole = fs_err::read(&path).unwrap();
+
+        for at in ends[0]..whole.len() {
+            let mut bytes = whole.clone();
+            damage(&mut bytes, at);
+            fs_err::write(&path, &bytes).unwrap();
+
+            let mut wal = WriteAheadLog::new(&path, 1).unwrap();
+            let mut read = text(&wal.read_all_ops().unwrap());
+            let in_front = ends[1..].iter().filter(|end| **end <= at).count();
+            assert!(read.len() >= in_front, "byte {at} cost an op before it");
+            assert_eq!(read, text(&ops)[..read.len()], "byte {at}");
+
+            wal.write_op(&op("later", 4)).unwrap();
+            drop(wal);
+            read.extend(text(&[op("later", 4)]));
+            assert_eq!(ops_in(path.clone()), read, "byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_log_cut_at_any_byte_gives_a_prefix() {
+        recovers_a_prefix(|bytes, at| bytes.truncate(at));
+    }
+
+    #[test]
+    fn a_log_with_any_byte_damaged_gives_a_prefix() {
+        for bits in [0x01, 0x80, 0xff] {
+            recovers_a_prefix(|bytes, at| bytes[at] ^= bits);
+        }
+    }
+
+    /// A crash while the log is replaced leaves the old ops or the new ones, and never a mix.
+    #[test]
+    fn a_crash_while_the_log_is_replaced_leaves_one_of_the_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = [op("a", 1), op("b", 2), op("c", 3)];
+        let path = wal_with(dir.path(), &old);
+        let mut wal = WriteAheadLog::new(&path, 1).unwrap();
+        let new_log = NewLog {
+            tmp_path: path.with_extension("wal.tmp"),
+            replacement: None,
+            old: &mut wal,
+            ops: &old[2..],
+        };
+        let mut watched = Watched::new(new_log, dir.path(), "node_1.wal.tmp");
+        persist::replace(&mut watched).unwrap();
+
+        let read: Vec<_> = watched
+            .left
+            .iter()
+            .map(|left| ops_in(left.path().join("node_1.wal")))
+            .collect();
+        let (before, after) = read.split_at(5);
+        assert!(before.iter().all(|ops| *ops == text(&old)), "{before:?}");
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().all(|ops| *ops == text(&old[2..])), "{after:?}");
+    }
+
+    /// The old log is open again after the rename failed, and takes writes.
+    #[test]
+    fn a_new_log_that_got_no_name_leaves_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = wal_with(dir.path(), &[op("a", 1)]);
+        let mut wal = WriteAheadLog::new(&path, 1).unwrap();
+        let mut new_log = NewLog {
+            tmp_path: path.with_extension("wal.tmp"),
+            replacement: None,
+            old: &mut wal,
+            ops: &[],
+        };
+        new_log.write().unwrap();
+        new_log.sync().unwrap();
+        new_log.set_aside().unwrap();
+        fs::remove_file(&new_log.tmp_path).unwrap();
+        assert!(new_log.publish().is_err());
+
+        wal.write_op(&op("b", 2)).unwrap();
+        drop(wal);
+        assert_eq!(keys_in(&path), ["a", "b"]);
     }
 }

@@ -5,6 +5,7 @@ pub mod Batch
 pub mod Converge
 pub mod Digest
 pub mod Gc
+pub mod Journal
 pub mod Order
 pub mod Own
 pub mod Pages
@@ -52,6 +53,11 @@ from Rattle.wavekv.crate.needs use
     ops-apply-impl-CoreState-set-returns-clause-keeps-goal,
     ops-apply-impl-CoreState-set-returns-clause-others-goal,
     ops-impl-CoreState-execute_set-returns-clause-holds-goal
+pub from Rattle.wavekv.crate.proofs.Journal use
+    persist-journal-impl-Journal-L-append-returns-clause-follows,
+    persist-journal-impl-Journal-L-append-returns-then-is_empty-clause-follows,
+    persist-journal-impl-Journal-L-append-returns-then-is_empty-clause-logged,
+    persist-journal-impl-Journal-L-finish-returns-clause-whole
 pub from Rattle.wavekv.crate.proofs.Own use
     ops-apply-impl-CoreState-max_own_seq-returns-clause-greatest,
     ops-apply-impl-CoreState-max_own_seq-returns-clause-held

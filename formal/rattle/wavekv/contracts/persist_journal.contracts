@@ -1,0 +1,26 @@
+@pub(crate) fn into_ops(self) -> Vec<StateOp>
+    ensures all { result ≡ self.field-0 }
+@pub(crate) fn new(log: Option<L>) -> Self
+    ensures fresh { (result.log ≡ log) × (result.tail ≡ None) }
+@pub(crate) fn read(&self) -> Result<Logged, L::Error>
+    ensures all { (log : _) (ops : _) → self.now.log ≡ Some log → result ≡ Ok ops → ops.field-0 ≡ L-Log.content log }
+@pub(crate) fn append(&mut self, ops: Vec<StateOp>, defer: bool) -> Result<Logged, L::Error>
+    ensures same { (logged : _) → result ≡ Ok logged → logged.field-0 ≡ ops }
+    ensures logged { (ok : _) (old : _) → result ≡ Ok ok → self.old.log ≡ Some old → (new : _) × (self.new.log ≡ Some new) × (L-Log.content new ≡ L-Log.content old ++ ops) }
+    ensures synced { (ok : _) (new : _) → result ≡ Ok ok → defer ≡ false → ops ≢ [] → self.new.log ≡ Some new → L-Log.is_synced new }
+    ensures follows { (ok : _) (tail : _) → result ≡ Ok ok → self.old.log ≢ None → self.old.tail ≡ Some tail → self.new.tail ≡ Some (tail ++ ops) }
+    ensures idle { self.old.tail ≡ None → self.new.tail ≡ None }
+    ensures refused { (why : _) → result ≡ Err why → self.new.tail ≡ self.old.tail }
+@pub(crate) fn sync(&mut self) -> Result<(), L::Error>
+    ensures synced { (new : _) → result ≡ Ok tt → self.new.log ≡ Some new → L-Log.is_synced new }
+    ensures tail { self.new.tail ≡ self.old.tail }
+@pub(crate) fn begin(&mut self) -> bool
+    ensures refused { self.old.tail ≢ None → (result ≡ false) × (self.new ≡ self.old) }
+    ensures started { self.old.tail ≡ None → (result ≡ true) × (self.new.log ≡ self.old.log) }
+    ensures tail { self.old.tail ≡ None → self.old.log ≢ None → self.new.tail ≡ Some [] }
+@pub(crate) fn finish(&mut self, saved: Option<Saved>) -> Result<(), L::Error>
+    ensures whole { (log : _) (new : _) (tail : _) (before : _) (first : specs.State) → self.old.log ≡ Some log → self.new.log ≡ Some new → self.old.tail ≡ Some tail → L-Log.content log ≡ before ++ tail → (key : List ℕ) → specs.replayed (specs.replayed first before) (L-Log.content new) key ≡ specs.replayed first (L-Log.content log) key }
+    ensures log { self.old.log ≢ None → self.new.log ≢ None }
+    ensures unsaved { saved ≡ None → self.new.log ≡ self.old.log }
+    ensures cut { (log : _) (tail : _) (it : _) → result ≡ Ok tt → saved ≡ Some it → self.old.log ≡ Some log → self.old.tail ≡ Some tail → (new : _) × (self.new.log ≡ Some new) × (L-Log.content new ≡ tail) }
+    ensures idle { self.new.tail ≡ None }

@@ -1,0 +1,136 @@
+-- The goals of persist/journal.rs, and lemmas on the ops of a log.
+from RattleGenerated.Prelude use ThisTarget
+mod Journal ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use ◌≡◌, ◌⊎◌, inl, inr, Option, None, Some, List, true, cond, [], ◌∷◌, ◌++◌, eqb, length
+from Rattle.core.specs.Derive.Clones use law_from
+from Rattle.core.specs.Traits.Clone use all_equal
+from Rattle.std.contracts use string-String-read-Hidden
+from Rattle.wavekv.contracts use ops-StateOp-impl-Clone-derived
+from Rattle.wavekv.crate.needs use
+    persist-journal-impl-Journal-L-append-returns-clause-follows-goal,
+    persist-journal-impl-Journal-L-append-returns-then-is_empty-clause-follows-goal,
+    persist-journal-impl-Journal-L-append-returns-then-is_empty-clause-logged-goal,
+    persist-journal-impl-Journal-L-finish-returns-clause-whole-goal
+from Rattle.wavekv.types use types-Entry as Entry, Set, Clear
+from Rattle.wavekv.specs use Op, State, replayed, same_key, step
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌
+
+with_nothing : (xs : List Op) → xs ++ [] ≡ xs
+with_nothing [] = refl
+with_nothing (x ∷ xs) = ap (λ rest. x ∷ rest) (with_nothing xs)
+
+replayed_append : (before : State) (xs ys : List Op) → replayed before (xs ++ ys) ≡ replayed (replayed before xs) ys
+replayed_append before [] ys = refl
+replayed_append before (x ∷ xs) ys = replayed_append (step before x) xs ys
+
+-- What the last op on a key leaves there: nothing, or an entry. Without such an op, what was there.
+abbrev touched : Op → List ℕ → Option (Option Entry)
+touched (Set entry) key = cond (same_key key entry.key) (Some (Some entry)) None
+touched (Clear other) key = cond (same_key key other) (Some None) None
+touched _ key = None
+
+abbrev over : Option (Option Entry) → Option Entry → Option Entry
+over None held = held
+over (Some it) _ = it
+
+abbrev or_else : Option (Option Entry) → Option (Option Entry) → Option (Option Entry)
+or_else None it = it
+or_else (Some it) _ = Some it
+
+abbrev last : List Op → List ℕ → Option (Option Entry)
+last [] key = None
+last (op ∷ rest) key = or_else (last rest key) (touched op key)
+
+step_is : (before : State) (op : Op) (key : List ℕ) → step before op key ≡ over (touched op key) (before key)
+step_is before op key = grind
+
+over_both : (x y : Option (Option Entry)) (held : Option Entry) → over x (over y held) ≡ over (or_else x y) held
+over_both None y held = refl
+over_both (Some it) y held = refl
+
+replayed_is : (before : State) (ops : List Op) (key : List ℕ) → replayed before ops key ≡ over (last ops key) (before key)
+replayed_is before [] key = refl
+replayed_is before (op ∷ rest) key =
+    replayed_is (step before op) rest key
+      ∙ ap (over (last rest key)) (step_is before op key)
+      ∙ over_both (last rest key) (touched op key) (before key)
+
+over_again : (x : Option (Option Entry)) (held : Option Entry) → over x (over x held) ≡ over x held
+over_again None held = refl
+over_again (Some it) held = refl
+
+-- A log that is replayed over its own result changes nothing.
+replayed_again : (before : State) (ops : List Op) → replayed (replayed before ops) ops ≡ replayed before ops
+replayed_again before ops = fun_ext λ key.
+    replayed_is (replayed before ops) ops key
+      ∙ ap (over (last ops key)) (replayed_is before ops key)
+      ∙ over_again (last ops key) (before key)
+      ∙ sym (replayed_is before ops key)
+
+-- The snapshot has the ops `before`, and the log still has them too.
+old_log : (first : State) (before tail : List Op)
+    → replayed (replayed first before) (before ++ tail) ≡ replayed first (before ++ tail)
+old_log first before tail =
+    replayed_append (replayed first before) before tail
+      ∙ ap (λ state. replayed state tail) (replayed_again first before)
+      ∙ sym (replayed_append first before tail)
+
+-- ---- The goals
+
+no_ops : (ops : List Op) → eqb (length ops) 0 ≡ true → ops ≡ []
+no_ops [] _ = refl
+no_ops (_ ∷ _) is = grind only (is)
+
+pub persist-journal-impl-Journal-L-append-returns-then-is_empty-clause-logged {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → persist-journal-impl-Journal-L-append-returns-then-is_empty-clause-logged-goal {𝓁}
+persist-journal-impl-Journal-L-append-returns-then-is_empty-clause-logged generics known ok old _ is =
+    let nothing = no_ops known.args.ops (grind only (known.if-is_empty.is, known.is_empty.ensures.value)) in
+    (old, grind only (known.end-self, is), sym (ap (λ ops. generics.L-Log.content old ++ ops) nothing ∙ with_nothing (generics.L-Log.content old)))
+
+pub persist-journal-impl-Journal-L-append-returns-then-is_empty-clause-follows {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+    → persist-journal-impl-Journal-L-append-returns-then-is_empty-clause-follows-goal {𝓁}
+persist-journal-impl-Journal-L-append-returns-then-is_empty-clause-follows generics known ok tail _ _ is =
+    let nothing = no_ops known.args.ops (grind only (known.if-is_empty.is, known.is_empty.ensures.value)) in
+    grind only (known.end-self, is, nothing, with_nothing tail)
+
+pub persist-journal-impl-Journal-L-append-returns-clause-follows {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → persist-journal-impl-Journal-L-append-returns-clause-follows-goal {𝓁}
+persist-journal-impl-Journal-L-append-returns-clause-follows generics known ok tail _ has is =
+    elim known.after-match-as_mut.branch [
+      inl way ↦ elim way.after-match-as_mut-in-Some.branch [
+        inl more ↦
+          let adds = more.extend_from_slice.ensures.value in
+          let exact = all_equal (law_from {0} (ops-StateOp-impl-Clone-derived {𝓁}).exact tt Unit) _ adds.0 adds.1 in
+          grind only (exact, adds.2, more.deref-in-Some.ensures.value, more.in-Some-as_mut.is, way.as_mut-in-Some.ensures.found,
+            way.as_mut-in-Some.ensures.updates, is, way.self-tail-is, known.end-self)
+      | inr more ↦ grind only (more.in-None-as_mut.is, way.as_mut-in-Some.ensures.found, is) ]
+    | inr way ↦ absurd (has (grind only (way.in-None.is, known.as_mut.ensures.found))) ]
+
+pub persist-journal-impl-Journal-L-finish-returns-clause-whole {𝓁} :
+    ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ → persist-journal-impl-Journal-L-finish-returns-clause-whole-goal {𝓁}
+persist-journal-impl-Journal-L-finish-returns-clause-whole generics known log new tail before first is_log is_new is_tail is_end key =
+    by_case new_or_old where
+      content : generics.L.Value → List Op
+      content = generics.L-Log.content
+
+      new_or_old : (content new ≡ tail) ⊎ (content new ≡ content log)
+      new_or_old = elim known.after-match.branch [
+        inl way ↦ elim way.replace.ensures.either [
+          inl it ↦ inl (grind only (it, way.deref.ensures.value, way.in-Some-2.is, known.take-tail.ensures.value, is_tail, way.in-Some.is,
+            known.as_mut.ensures.updates, known.end-self, is_new))
+          | inr it ↦ inr (grind only (it, way.in-Some.is, known.as_mut.ensures.found, known.as_mut.ensures.updates, known.end-self, is_log, is_new)) ]
+          | inr way ↦ inr (grind only (way.end-value-field-0, known.as_mut.ensures.found, known.as_mut.ensures.updates, known.end-self, is_log, is_new)) ]
+
+      by_case : (content new ≡ tail) ⊎ (content new ≡ content log) → replayed (replayed first before) (content new) key ≡ replayed first (content log) key
+      by_case (inl it) =
+          ap (λ ops. replayed (replayed first before) ops key) it
+            ∙ ap (λ state. state key) (sym (replayed_append first before tail))
+            ∙ ap (λ ops. replayed first ops key) (sym is_end)
+      by_case (inr it) =
+          ap (λ ops. replayed (replayed first before) ops key) (it ∙ is_end)
+            ∙ ap (λ state. state key) (old_log first before tail)
+            ∙ ap (λ ops. replayed first ops key) (sym is_end)

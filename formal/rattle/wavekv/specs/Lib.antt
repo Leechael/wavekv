@@ -13,7 +13,7 @@ from Rattle.core.specs.Numbers.Int use Fits as InRange, unsigned
 from RattleIntegers.Integer use ltb_ℤ
 use Rattle.std.specs.Collections.Hashed as Hashed
 from Rattle.wavekv.types use types-Metadata as Metadata, types-Entry as Entry, ops-CoreState as CoreState,
-    node-Winners as Winners, node-Change as Change
+    ops-StateOp, Set, Clear, node-Winners as Winners, node-Change as Change
 
 -- ---- lww.rs
 
@@ -279,3 +279,38 @@ SameEntries xs ys = (entry : Entry) → (Has entry xs → Has entry ys) × (Has 
 abbrev pub IsCoherent : State → List Entry → Type 0
 IsCoherent before entries =
     (key : List ℕ) (x y : Entry) → InPlay before entries key x → InPlay before entries key y → x.meta ≡ y.meta → x ≡ y
+
+-- ---- persist/replace.rs
+
+-- How far new content of a file has come: written to a temporary file, forced to disk, without the old file in
+-- the way, under its name, and there for good.
+pub data Stage : Type 0 where
+  Start : Stage
+  Written : Stage
+  Synced : Stage
+  Alone : Stage
+  Published : Stage
+  Settled : Stage
+
+-- ---- persist/journal.rs
+
+abbrev pub Op : Type 0
+Op = ops-StateOp
+
+-- What one op of the log does to the entries. Only `Set` and `Clear` touch them.
+abbrev pub step : State → Op → State
+step before (Set entry) = put before entry
+step before (Clear key) = λ other. cond (same_key other key) None (before other)
+step before _ = before
+
+-- The entries after a start from a snapshot with the entries `before` and a log with these ops.
+abbrev pub replayed : State → List Op → State
+replayed before [] = before
+replayed before (op ∷ rest) = replayed (step before op) rest
+
+-- ---- ops/own_seq.rs
+
+-- Every seq that a node is known to have used is below `bound`: those of its entries, and its own ack.
+abbrev pub UsedBelow : CoreState → ℕ → Type 0
+UsedBelow state bound = (ack state state.id < bound)
+    × ((slot : Slot) → listed state slot ≡ true → slot.0 ≡ state.id → slot.1 < bound)

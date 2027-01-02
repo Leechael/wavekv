@@ -1,5 +1,6 @@
 mod apply;
 mod gc;
+mod own_seq;
 
 use crate::types::{Entry, Metadata, NodeId, PeerState};
 use serde::{Deserialize, Serialize};
@@ -269,10 +270,6 @@ impl CoreState {
 
     pub fn acks(&self) -> &HashMap<NodeId, u64> {
         &self.acks
-    }
-
-    pub fn ack_for(&self, origin: NodeId) -> u64 {
-        self.acks.get(&origin).copied().unwrap_or(0)
     }
 
     /// Adopt a peer's reported ack map monotonically (R1/R2 are enforced by the caller).

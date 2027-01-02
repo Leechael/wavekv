@@ -2,11 +2,14 @@
 #![targets("x86_64-linux")]
 
 //! Files of wavekv that are proved. link.py writes `delta::scan`, `digest::encoding`, `lww`, `node::winners`,
-//! `ops::apply` and `ops::gc` from the files of the same name in wavekv/src.
+//! `ops::apply`, `ops::gc`, `ops::own_seq`, `persist::journal`, `persist::replace` and `wal::record` from the files
+//! of the same name in wavekv/src.
 
 pub mod delta;
 pub mod digest;
 pub mod lww;
 pub mod node;
 pub mod ops;
+pub mod persist;
 pub mod types;
+pub mod wal;
