@@ -102,6 +102,10 @@ pub struct NodeState {
     /// ack map. See [`NodeState::begin_bootstrap`].
     bootstrap_pending: bool,
 
+    /// The start found a damaged snapshot and used the backup, which has to stay until a
+    /// new snapshot is on disk.
+    keep_backup: bool,
+
     /// Durable ops written after an in-flight snapshot was encoded.
     wal_tail: Option<Vec<StateOp>>,
 
@@ -115,6 +119,8 @@ pub struct NodeState {
 struct PendingSnapshot {
     path: PathBuf,
     encoded: Vec<u8>,
+    /// The file at `path` is damaged, and the backup is the only good snapshot.
+    keep_backup: bool,
 }
 
 impl PendingSnapshot {
@@ -136,7 +142,7 @@ impl PendingSnapshot {
             writer.get_ref().sync_all()?;
         }
 
-        if self.path.exists() {
+        if !self.keep_backup && self.path.exists() {
             let backup = self.path.with_extension("snapshot.bak");
             let _ = fs::rename(&self.path, &backup);
         }
@@ -297,6 +303,7 @@ impl NodeState {
                     self.core.set_id(self.id);
                     self.dirty = false;
                     if candidate == &backup {
+                        self.keep_backup = path.exists();
                         warn!("primary snapshot unusable; recovered from {backup:?}");
                     }
                     return Ok(true);
@@ -350,7 +357,11 @@ impl NodeState {
         if self.wal.is_some() {
             self.wal_tail = Some(Vec::new());
         }
-        Ok(Some(PendingSnapshot { path, encoded }))
+        Ok(Some(PendingSnapshot {
+            path,
+            encoded,
+            keep_backup: self.keep_backup,
+        }))
     }
 
     fn finish_persist(&mut self, written: bool) -> Result<()> {
@@ -359,6 +370,7 @@ impl NodeState {
             self.dirty = true;
             return Ok(());
         }
+        self.keep_backup = false;
         let Some(wal) = self.wal.as_mut() else {
             return Ok(());
         };
@@ -1257,6 +1269,7 @@ impl Node {
             entries_merged: 0,
             entries_rejected: 0,
             bootstrap_pending: false,
+            keep_backup: false,
             wal_tail: None,
             wal_synced_at: Instant::now(),
         };
@@ -1305,6 +1318,7 @@ impl Node {
             entries_merged: 0,
             entries_rejected: 0,
             bootstrap_pending: false,
+            keep_backup: false,
             wal_tail: None,
             wal_synced_at: Instant::now(),
         };
