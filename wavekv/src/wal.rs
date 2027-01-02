@@ -78,6 +78,10 @@ pub struct WriteAheadLog {
     syncs: u64,
     /// Whether an append has landed in the page cache but not yet on disk.
     unsynced: bool,
+    /// Where the last whole record ends.
+    end: u64,
+    /// An append failed, and what it left behind `end` has not been cut off yet.
+    torn: bool,
 }
 
 impl WriteAheadLog {
@@ -90,6 +94,8 @@ impl WriteAheadLog {
             writer: None,
             syncs: 0,
             unsynced: false,
+            end: 0,
+            torn: false,
             sequence: 0,
             node_id,
         };
@@ -123,6 +129,7 @@ impl WriteAheadLog {
 
             info!("Created new WAL file: {:?}", self.file_path);
             self.writer = Some(writer);
+            self.end = 4 + header_len as u64;
         } else {
             // Existing file - verify header and find last sequence
             let mut reader = BufReader::new(&file);
@@ -160,6 +167,7 @@ impl WriteAheadLog {
 
             let writer = BufWriter::new(file);
             self.writer = Some(writer);
+            self.end = valid_end;
 
             info!(
                 "Opened existing WAL file: {:?}, last sequence: {}",
@@ -167,6 +175,7 @@ impl WriteAheadLog {
             );
         }
 
+        self.torn = false;
         Ok(())
     }
 
@@ -270,15 +279,41 @@ impl WriteAheadLog {
     /// hundred. Buffering in *user* space would give up the cheap half of that
     /// guarantee, so the BufWriter is flushed on every append; only the fsync is
     /// deferred.
+    ///
+    /// After an error the log holds none of `state_ops`. Replay stops at a torn
+    /// record, so the next append must not land behind one.
     pub fn append_ops(&mut self, state_ops: &[StateOp]) -> Result<()> {
         if state_ops.is_empty() {
             return Ok(());
         }
+        if self.torn {
+            self.cut_torn_append()
+                .context("failed to cut a torn record off the WAL")?;
+        }
 
+        let sequence = self.sequence;
+        match self.append_records(state_ops) {
+            Ok(written) => self.end += written,
+            Err(err) => {
+                self.sequence = sequence;
+                self.torn = self.writer.is_some();
+                if let Err(err) = self.cut_torn_append() {
+                    // Tried again before the next append
+                    warn!("failed to cut a torn record off the WAL: {err:#}");
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns how many bytes were written.
+    fn append_records(&mut self, state_ops: &[StateOp]) -> Result<u64> {
         let writer = self
             .writer
             .as_mut()
             .ok_or_else(|| anyhow!("WAL writer not initialized"))?;
+        let mut written = 0;
 
         // Marked before the first byte moves, not after the flush succeeds: a
         // partial write leaves bytes in the file that a later sync still has to
@@ -296,12 +331,27 @@ impl WriteAheadLog {
 
             writer.write_all(&entry_len.to_le_bytes())?;
             writer.write_all(&entry_bytes)?;
+            written += 4 + entry_len as u64;
 
             trace!("Wrote WAL op: sequence={}, op={state_op:?}", self.sequence);
         }
 
         writer.flush()?;
 
+        Ok(written)
+    }
+
+    /// Cut the file back to the last whole record, and drop what is left in the buffer.
+    fn cut_torn_append(&mut self) -> Result<()> {
+        let Some(writer) = self.writer.take() else {
+            return Ok(());
+        };
+        // Not `into_inner`, which would write out what is still in the buffer
+        let (file, _) = writer.into_parts();
+        let cut = file.set_len(self.end);
+        self.writer = Some(BufWriter::new(file));
+        cut?;
+        self.torn = false;
         Ok(())
     }
 
