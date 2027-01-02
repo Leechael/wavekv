@@ -21,7 +21,7 @@ cd formal && lake build
 | `Metadata` | `lww.rs`: `impl Ord for Metadata` | the `(timestamp, node, seq)` comparison is a total order |
 | `Lww` | `lww.rs`: `beats`; `node.rs`: `sync`; `ops.rs`: `execute(Set)` | per-key and whole-state merge is a join-semilattice; `convergence` (strong eventual consistency) |
 | `MergeBatch` | `node/winners.rs`; `node.rs`: `merge_batch`, `alloc_entry_meta`, `put`/`delete`; `admission.rs`: `check_clock` | the staged batch equals one-at-a-time merge; convergence under entry-only admission; a counterexample for clock admission; local writes always beat the held entry, so convergence includes them |
-| `Delta` | `delta.rs`: `compute_delta` | resuming from each page cursor yields exactly the owed entries, once each |
+| `Delta` | `delta/scan.rs`: `compute_delta` | resuming from each page cursor yields exactly the owed entries, once each |
 | `TombstoneGc` | `node.rs`: `collect_tombstone_garbage` (two-phase `gc_marked`); `ops.rs`: `execute(Clear)` | GC clears only tombstones that every peer acked and the previous call marked; no older value is ever held again under the delivery bound |
 | `Digest` | `digest.rs`: `StateDigest::compute` | the length-prefixed encoding is injective, so digests are equal iff states are |
 
@@ -66,7 +66,7 @@ equal received sets do not imply equal states until clocks catch up
 ## Proofs of the Rust code
 
 [Rattle](https://rattlefoundation.org) is a language that reads like Rust and proves that a
-function returns and meets its contract, for every input. `rattle/verify.sh` takes three files of the crate as
+function returns and meets its contract, for every input. `rattle/verify.sh` takes the files below as
 cargo compiles them, adds the contracts, and proves them. CI runs it, so a change that breaks a
 contract fails there.
 
@@ -74,34 +74,42 @@ contract fails there.
 | --- | --- |
 | `lww.rs` | `cmp` is the exact `(timestamp, node, seq)` order, and it is total. `beats` is true if nothing is held or the candidate is greater in that order, and only then. `stamp` is never below the clock, is above the held timestamp (unless that is `i64::MAX`), and is at most one above it or the clock itself. |
 | `node/winners.rs` | How `merge_batch` picks the winners of a batch before it applies any. `offer` stages an entry if and only if it beats what its key holds after the entries before it, and reports the sizes that the capacity check counts. The staged entries have different keys. |
-| `ops/apply.rs` | `set` holds the entry and leaves other keys alone. It removes the index item of the entry that it replaces, adds the new one, and leaves the others, also where two keys share a `(node, seq)`. It raises `next_seq` past an own seq, and only for an own entry and only that far. `bump_ack` raises one ack to the maximum and never lowers it. For a seq of `u64::MAX`, which does not occur in normal operation, only the latter is stated. No other field changes. |
+| `delta/scan.rs` | `compute_delta`, for every store, acks, cursor and limits. The page is the next part of what the peer is owed: the held entries above its acks and after the cursor, in the order of the index, with none left out. `page` is `None` only if nothing is left. Otherwise the cursor is the seq of the last entry, the next owed entry has another seq, and it did not fit. An entry goes over a limit only if it is the first one or has the seq of the one before. So each page has an entry if one is owed. It assumes that the index fits the entries and that their sizes add up to less than 2^64. A third premise, `words`, says that the ids and seqs in the index are `u32` and `u64`. Their types make that true, but Rattle does not know it for the items of a set. |
+| `ops/apply.rs` | `set` holds the entry and leaves other keys alone. It removes the index item of the entry that it replaces, adds the new one, and leaves the others, also where two keys share a `(node, seq)`. It raises `next_seq` past an own seq, and only for an own entry and only that far. `bump_ack` raises one ack to the maximum and never lowers it. For a seq of `u64::MAX`, which does not occur in normal operation, only the latter is stated. No other field changes. `max_own_seq` is the highest own seq in the index, or 0. |
 
-Two theorems join these contracts. They are in `rattle/wavekv/src/node/batch.rt`, as functions that call
-the functions above and decide nothing themselves:
+Some theorems join these contracts. They are functions in `rattle/wavekv/src` that call the functions above
+and decide nothing themselves:
 
-- `merge`: staging a batch and then setting the winners leaves the same entry under each key as merging
-  the entries one by one with `beats`.
-- `two_replicas`: two replicas that hold the same entries, and get the same set of entries, hold the same
-  entries again. The order, the repeats and the split into batches can differ. This is `convergence` of
-  `Lww.lean`, proved again for the Rust functions. It has the same assumption, that a
+- `merge` in `node/batch.rt`: staging a batch and then setting the winners leaves the same entry under
+  each key as merging the entries one by one with `beats`.
+- `two_replicas` in `node/batch.rt`: two replicas that hold the same entries, and get the same set of
+  entries, hold the same entries again. The order, the repeats and the split into batches can differ. This is
+  `convergence` of `Lww.lean`, proved again for the Rust functions. It has the same assumption, that a
   `(timestamp, node, seq)` is never used for two different entries of a key (`IsCoherent`).
+- `all_pages` in `delta/pages.rt`: asking for page after page, until there is none, ends. The pages together
+  have each held entry above the acks, and nothing else, in the order of the index. None comes twice, because the
+  index is a set. This is `paginate_complete` of
+  `Delta.lean`, proved again for the Rust function.
+- `execute_set` in `ops.rt`: `compute_delta` needs an index that has the items of the held entries and no
+  others. `set` keeps it so.
 
 To run it, put the [v0.1.0-preview.4 package](https://github.com/rattle-foundation/rattle/releases/tag/v0.1.0-preview.4)
 for Linux x86-64 on `PATH`. It also needs Python 3.11.
 
 ```sh
 formal/rattle/verify.sh      # a few seconds
-formal/rattle/negatives.py   # 57 wrong edits, each has to be refused; some minutes, not in CI
+formal/rattle/negatives.py   # 84 wrong edits, each has to be refused; some minutes, not in CI
 ```
 
-- `contracts/` has the contracts, one block for each function, and `specs/Lib.antt` the words they use.
+- `contracts/` has the contracts, one block for each function, and `specs/` the words they use.
 - `proofs/` has the proofs that Rattle doesn't find by itself. They name the steps of `set`,
-  `index_remove_for_key`, `winner` and `place`, so a harmless rewrite of these can need a new proof.
-- `src/types.rt`, `src/node.rt` and `src/ops.rt` repeat the types that the three files use.
+  `index_remove_for_key`, `winner`, `place`, `max_own_seq` and `compute_delta`, so a harmless rewrite of these
+  can need a new proof.
+- `src/types.rt`, `src/node.rt`, `src/ops.rt` and `src/delta.rt` repeat the types that these files use.
 - `link.py` adds the contracts. It also checks that the repeated types have the fields and derives of
-  the real ones, that cargo compiles these files and no second `beats`, `stamp`, `compare_entries` or
-  `cmp` of `Metadata`, and that the number of calls of `beats`, `stamp`, `offer`,
-  `into_entries`, `set` and `index_remove_for_key` is as expected.
+  the real ones, that cargo compiles these files and no second `beats`, `stamp`, `compare_entries`,
+  `compute_delta`, `entry_weight` or `cmp` of `Metadata`, and that the number of calls of `beats`, `stamp`,
+  `offer`, `into_entries`, `set`, `index_remove_for_key`, `compute_delta` and `max_own_seq` is as expected.
 
 ### When it fails
 
@@ -126,10 +134,16 @@ What this doesn't cover:
   passes the winners through the WAL to `set`. The theorems are about entries that are all admitted, and
   `merge` repeats the order of these calls. The test
   `random_batches_give_what_their_entries_give_one_by_one` compares the real `merge_batch` with `sync`.
-- **The other callers.** `sync`, admission, the ack rules R1 to R5, `compute_delta` and the WAL are not
+- **The use of the pages.** Not proved: when a node takes over the acks of a peer after a page, what acks and
+  cursor it passes, and the full exchange after a digest mismatch. `a_round_of_several_pages_leaves_nothing_out`
+  in `wavekv/src/tests.rs` tests one round of three pages. `all_pages` is about a store that does not change
+  between two pages.
+- **The index after `Clear` and after a load.** That these two leave an index that fits the entries is
+  tested, not proved.
+- **The other callers.** `sync`, admission, the ack rules R1 to R5 and the WAL are not
   proved here. `wavekv/tests/merge_rules.rs` and the other tests check how they use these functions, but
   only for the cases that they try.
 - **The Lean theorems.** Nothing proves that the Lean models and these contracts say the same. Only
-  `convergence` is proved for both.
+  `convergence` and `paginate_complete` are proved for both.
 - **Trusted:** Rattle with its checker and its model of Rust's standard library, and `link.py`. Rattle
   runs some of its checks only on a whole program, and this is a library.

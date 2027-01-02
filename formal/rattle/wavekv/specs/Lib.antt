@@ -1,3 +1,7 @@
+pub mod Paging
+pub use Rattle.wavekv.specs.Paging as paging
+pub from Rattle.wavekv.specs.Paging use Data, Slot, slot_cmp
+
 from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, suc
 from RattleGenerated.Prelude use ◌<ℤ◌, ◌≤ℤ◌, pos, ◌≡◌, ◌⊎◌, Bool, true, false, cond, not, ◌||◌, ◌&&◌, ltb, Option, None, Some, List, [], ◌∷◌, ◌++◌, length, ⊤, ℤ, ◌-ℤ◌
 pub from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less
@@ -20,13 +24,6 @@ abbrev pub AtMostNext : ℤ → ℤ → Type 0
 AtMostNext old new = new -ℤ old ≤ℤ pos 1
 
 -- ---- ops/apply.rs
-
--- An item of the origin index: (origin, seq, key).
-abbrev pub Slot : Type 0
-Slot = ℕ × ℕ × List ℕ
-
-abbrev pub slot_cmp : Slot → Slot → Ordering
-slot_cmp x y = and_then (nat_cmp x.0 y.0) (and_then (nat_cmp x.1 y.1) (list_cmp nat_cmp x.2 y.2))
 
 -- What the state holds for a key.
 abbrev pub held : CoreState → List ℕ → Option Entry
@@ -58,9 +55,6 @@ SameButAcks a b = (b.data ≡ a.data) × (b.origin_index ≡ a.origin_index) × 
     × (b.members ≡ a.members) × (b.id ≡ a.id) × (b.next_seq ≡ a.next_seq)
 
 -- ---- node/winners.rs
-
-abbrev pub Data : Type 0
-Data = List (List ℕ × Entry)
 
 -- What each key holds.
 abbrev pub State : Type 0

@@ -15,11 +15,13 @@ SOURCE = HERE.parents[1] / "wavekv/src"
 PROOF = HERE / "wavekv"
 # Each linked file, the line that includes it, and its contracts
 LINKED = {
+    "delta/scan": ("delta.rs", "mod scan;", "delta_scan.contracts"),
     "lww": ("lib.rs", "mod lww;", "lww.contracts"),
     "node/winners": ("node.rs", "mod winners;", "node_winners.contracts"),
     "ops/apply": ("ops.rs", "mod apply;", "ops_apply.contracts"),
 }
 TYPES = {
+    "delta": ["struct PageInfo", "struct Delta"],
     "types": ["type NodeId", "struct Metadata", "struct Entry"],
     "node": ["struct Winners", "struct Change"],
     "ops": ["struct CoreState"],
@@ -27,6 +29,8 @@ TYPES = {
 # How often the other files call a linked function. Code that stops calling one is no longer covered by its proof.
 # After a wanted change, correct the number.
 CALLS = {
+    "compute_delta(": 3,
+    "max_own_seq(": 1,
     "beats(": 1,
     "stamp(": 1,
     "offer(": 1,
@@ -35,7 +39,7 @@ CALLS = {
     "index_remove_for_key(": 1,
 }
 # A second function of these names could be called instead. Of the methods, rustc refuses a second one.
-FREE = ["beats", "stamp", "compare_entries"]
+FREE = ["beats", "stamp", "compare_entries", "compute_delta", "entry_weight"]
 HEADER = re.compile(r"\s*((?:pub(?:\([a-z]+\))? )?fn .*) \{")
 CLAUSE = re.compile(r"    (?:requires|ensures) [a-z]+ \{ [^{}]* \}")
 
@@ -122,8 +126,13 @@ def link(path, contract_file):
     if re.search(r"/\*|#!?\[|\b(macro_rules|include|unsafe|mod)\b", re.sub(r"//[^\n]*", "", source)):
         sys.exit(f"{path}.rs has a block comment, an attribute, a macro, a module or unsafe code")
     todo, output = contracts(PROOF / "contracts" / contract_file), []
-    for line in source.splitlines():
+    lines = iter(source.splitlines())
+    for line in lines:
         if re.search(r"\bfn\b", line.split("//")[0]):
+            # rustfmt breaks a long header into lines; the contract has it on one.
+            while line.endswith(("(", ",")):
+                line += next(lines).strip().join(["" if line.endswith("(") else " ", ""])
+            line = line.replace(",) ->", ") ->").replace(", ) ->", ") ->")
             header = HEADER.fullmatch(line)
             if not header or header[1] not in todo:
                 sys.exit(f"{path}.rs: no contract for this function: {line.strip()}")

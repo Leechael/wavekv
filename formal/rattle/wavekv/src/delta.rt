@@ -1,0 +1,18 @@
+//! `PageInfo` and `Delta` of wavekv/src/delta.rs. link.py compares them.
+
+mod pages;
+pub mod scan;
+
+use crate::types::{Entry, NodeId};
+
+#[derive(Clone, Copy, Drop)]
+pub struct PageInfo {
+    pub cursor: (NodeId, u64),
+    pub last: bool,
+}
+
+#[derive(Drop)]
+pub struct Delta {
+    pub entries: Vec<Entry>,
+    pub page: Option<PageInfo>,
+}

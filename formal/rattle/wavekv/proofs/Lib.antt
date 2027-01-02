@@ -3,12 +3,17 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Batch
 pub mod Converge
+pub mod Order
+pub mod Own
+pub mod Pages
+pub mod Paging
+pub mod Scan
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
 from Prim.Native.Nat use ℕ
 from RattleGenerated.Prelude use ◌++◌, ◌≡◌, ◌≢◌, Option, None, Some, List, Bool, true, false, inl, inr, [], ◌∷◌, ⊤
-from Rattle.core.specs.Lemmas.Traits.Cmp use nat_total, text_total, then_total, total_on
+from Rattle.core.specs.Lemmas.Traits.Cmp use text_total
 from Rattle.core.specs.Lemmas.Traits.Hash use default_hasher
 from Rattle.core.specs.Traits.Cmp use Equal, Ordering, IsTotalOrder, is_eq, list_cmp, nat_cmp
 from Rattle.std.specs.Collections.BTree use Ascends, altered, lookup
@@ -27,9 +32,32 @@ from Rattle.wavekv.crate.needs use
     ops-apply-impl-CoreState-set-returns-clause-indexes-goal,
     ops-apply-impl-CoreState-set-returns-clause-keeps-goal,
     ops-apply-impl-CoreState-set-returns-clause-others-goal,
-    ops-impl-CoreState-execute_set-returns-goal
+    ops-impl-CoreState-execute_set-returns-clause-holds-goal
+pub from Rattle.wavekv.crate.proofs.Own use
+    ops-apply-impl-CoreState-max_own_seq-returns-clause-greatest,
+    ops-apply-impl-CoreState-max_own_seq-returns-clause-held
+pub from Rattle.wavekv.crate.proofs.Pages use
+    delta-pages-all_pages-loop-delta-init,
+    delta-pages-all_pages-loop-delta-preserved,
+    delta-pages-all_pages-loop-delta-smaller,
+    delta-pages-all_pages-returns-in-None-clause-complete,
+    delta-pages-all_pages-returns-in-None-clause-exact,
+    ops-impl-CoreState-execute_set-returns-clause-indexed
+pub from Rattle.wavekv.crate.proofs.Scan use
+    delta-scan-compute_delta-returns-in-None-clause-next,
+    delta-scan-compute_delta-loop-scan-init,
+    delta-scan-compute_delta-returns-in-None-2-clause-next,
+    delta-scan-compute_delta-loop-scan-preserved,
+    delta-scan-compute_delta-loop-scan-smaller,
+    delta-scan-compute_delta-debug_assert!abort-else-allowed,
+    delta-scan-compute_delta-entry_weight-weight-requires-clause-fits,
+    delta-scan-compute_delta-overflow_add-bytes,
+    delta-scan-compute_delta-returns-then-bytes-max_bytes-clause-next,
+    delta-scan-compute_delta-overflow_add-bytes-2,
+    delta-scan-compute_delta-loop-scan-preserved-3
 from Rattle.wavekv.crate.proofs.Batch use
     all_set, apart_pushed, apart_set, at_place, first_pushed, first_set, no_place, place_inside, place_pushed, place_set, same_swapped
+from Rattle.wavekv.crate.proofs.Order use slot_itself, slot_same, slot_total, text_itself, text_same
 from Rattle.wavekv.crate.proofs.Converge use as_one_batch, convergence
 from Rattle.wavekv.specs use AreApart, Slot, at, held, joined, merged, same_key, place_of, slot_cmp, slot_of
 use Rattle.std.specs.Collections.Hashed as Hashed
@@ -38,27 +66,6 @@ from std.Bool use cond
 from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
 
 -- ---- ops/apply.rs
-
-text_itself : (x : List ℕ) → list_cmp nat_cmp x x ≡ Equal
-text_itself [] = refl
-text_itself (x ∷ xs) = grind only (text_itself xs)
-
-text_same : (x y : List ℕ) → is_eq (list_cmp nat_cmp x y) ≡ true → x ≡ y
-text_same [] [] _ = refl
-text_same [] (_ ∷ _) same = grind only (same)
-text_same (_ ∷ _) [] same = grind only (same)
-text_same (x ∷ xs) (y ∷ ys) same = grind only (same, text_same xs ys)
-
-slot_total : IsTotalOrder slot_cmp
-slot_total =
-    then_total (total_on (λ (it : Slot). it.0) nat_total)
-      (then_total (total_on (λ (it : Slot). it.1) nat_total) (total_on (λ (it : Slot). it.2) text_total))
-
-slot_itself : (x : Slot) → slot_cmp x x ≡ Equal
-slot_itself x = grind only (text_itself x.2)
-
-slot_same : (x y : Slot) → is_eq (slot_cmp x y) ≡ true → x ≡ y
-slot_same x y same = grind only (same, text_same x.2 y.2)
 
 -- The order that the index's tuples derive is `slot_cmp`.
 mod _ {cmp : Slot → Slot → Ordering} (key slot : Slot) (index : List (Slot × ⊤)) (ascends : Ascends cmp index)
@@ -208,8 +215,8 @@ node-winners-impl-Winners-into_entries-returns-clause-applied known store key =
 
 -- ---- node/batch.rt
 
-pub ops-impl-CoreState-execute_set-returns {𝓁} : ops-impl-CoreState-execute_set-returns-goal {𝓁}
-ops-impl-CoreState-execute_set-returns known key = by_case (same_key key known.args.entry.key) refl where
+pub ops-impl-CoreState-execute_set-returns-clause-holds {𝓁} : ops-impl-CoreState-execute_set-returns-clause-holds-goal {𝓁}
+ops-impl-CoreState-execute_set-returns-clause-holds known key = by_case (same_key key known.args.entry.key) refl where
   by_case : (b : Bool) → same_key key known.args.entry.key ≡ b
       → held known.args.self.new key ≡ cond b (Some known.args.entry) (held known.args.self.old key)
   by_case true same = ap (held known.args.self.new) (text_same key known.args.entry.key same) ∙ known.set.ensures.holds

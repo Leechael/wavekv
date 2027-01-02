@@ -3,7 +3,6 @@ mod apply;
 use crate::types::{Entry, NodeId, PeerState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Bound;
 
 /// Atomic state operations - lowest level instructions that mutate CoreState
 ///
@@ -312,21 +311,6 @@ impl CoreState {
 
     pub fn next_seq(&self) -> u64 {
         self.next_seq
-    }
-
-    /// Highest seq this node has ever authored, recovered from the live index.
-    /// Replaces v1's scan over every log bucket plus the data map (RFC 3.7).
-    pub fn max_own_seq(&self) -> u64 {
-        let start = Bound::Included((self.id, 0, String::new()));
-        let end = match self.id.checked_add(1) {
-            Some(next) => Bound::Excluded((next, 0, String::new())),
-            None => Bound::Unbounded,
-        };
-        self.origin_index
-            .range((start, end))
-            .next_back()
-            .map(|(_, seq, _)| *seq)
-            .unwrap_or(0)
     }
 }
 

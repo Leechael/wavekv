@@ -1,9 +1,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from RattleGenerated.Prelude use ◌≡◌, List
+from RattleGenerated.Prelude use ◌≡◌, List, None, ◌++◌, length
 from Prim.Native.Nat use ℕ
-from Rattle.wavekv.crate.given use node-batch-merge-given, node-batch-merge_all-given
+from Rattle.wavekv.crate.given use delta-pages-all_pages-given, delta-scan-compute_delta-given, node-batch-merge-given, node-batch-merge_all-given
+from Rattle.wavekv.specs.Paging use IsWithin, Slot, entries_of, is_above, keep, last_seq, owed, slots, weight
 from Rattle.wavekv.specs use IsSound, at, held, merged, merged_all, set_all, view
 
 abbrev pub node-batch-merge {𝓁} : node-batch-merge-given {𝓁, _}
@@ -16,4 +17,25 @@ node-batch-merge = record {
 abbrev pub node-batch-merge_all {𝓁} : node-batch-merge_all-given {𝓁, _}
 node-batch-merge_all = record {
   loop-batch = λ now. (key : List ℕ) → merged_all (held now.state.old) now.batch-iterator key ≡ merged_all (held now.args.state.old) now.args.batches key;
+}
+
+-- `scan` is at some place of the index, and what it has left is still owed.
+abbrev pub delta-scan-compute_delta {𝓁} : delta-scan-compute_delta-given {𝓁, _}
+delta-scan-compute_delta = record {
+  loop-scan = λ now.
+      ((front : List Slot) × (slots now.args.origin_index.now ≡ front ++ now.scan))
+      × (owed now.args.«data».now now.args.origin_index.now now.args.acks.now now.args.start_after
+          ≡ now.entries ++ entries_of now.args.«data».now (keep (is_above now.args.acks.now) now.scan))
+      × (now.last_included ≡ last_seq None now.entries)
+      × (now.bytes ≡ weight now.entries)
+      × IsWithin now.args.max_entries now.args.max_bytes now.entries;
+  loop-scan-measure = λ now. length now.scan;
+}
+
+abbrev pub delta-pages-all_pages {𝓁} : delta-pages-all_pages-given {𝓁, _}
+delta-pages-all_pages = record {
+  loop-delta = λ now.
+      owed now.args.store.now now.args.index.now now.args.acks.now None
+      ≡ now.entries ++ owed now.args.store.now now.args.index.now now.args.acks.now now.cursor;
+  loop-delta-measure = λ now. length (owed now.args.store now.args.index now.args.acks now.cursor);
 }

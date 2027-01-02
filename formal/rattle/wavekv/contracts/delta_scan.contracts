@@ -1,0 +1,9 @@
+@pub(super) fn entry_weight(entry: &Entry) -> usize
+    requires fits { specs.paging.weight_of entry.now < 2 ^ 64 }
+    ensures weight { result ≡ specs.paging.weight_of entry.now }
+@pub fn compute_delta(data: &BTreeMap<String, Entry>, origin_index: &BTreeSet<(NodeId, u64, String)>, acks: &HashMap<NodeId, u64>, start_after: Option<(NodeId, u64)>, max_entries: usize, max_bytes: usize) -> Delta
+    requires indexed { specs.paging.IsIndexed data.now origin_index.now }
+    requires words { specs.paging.Each specs.paging.IsWord (specs.paging.slots origin_index.now) }
+    requires fits { specs.paging.weight (specs.paging.entries_of data.now (specs.paging.slots origin_index.now)) < 2 ^ 64 }
+    ensures next { specs.paging.IsNext max_entries max_bytes (specs.paging.owed data.now origin_index.now acks.now start_after) result }
+    ensures limits { specs.paging.IsWithin max_entries max_bytes result.entries }

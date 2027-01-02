@@ -73,6 +73,34 @@ EDITS = [
     ("place_index_off", "node/winners.rs", "place sound", [("self.entries.len())", "self.entries.len().saturating_sub(1))")]),
     ("place_drops_others", "node/winners.rs", "place placed", [("                self.entries.push", "                self.entries.clear();\n                self.entries.push")]),
     ("result_is_empty", "node/winners.rs", "into_entries applied", [("        self.entries\n    }", "        Vec::new()\n    }")]),
+    # The pages of a delta
+    ("delta_sends_acked", "delta/scan.rs", "compute_delta loop-scan-preserved-3", [("if seq <= ack", "if seq < ack")]),
+    ("delta_jumps_too_far", "delta/scan.rs", "compute_delta loop-scan-preserved", [("ack.checked_add(1)", "ack.checked_add(2)")]),
+    ("delta_jumps_to_next_origin", "delta/scan.rs", "compute_delta loop-scan-preserved", [("match ack.checked_add(1) {\n                Some(next) => (origin, next, String::new()),", "match ack.checked_add(1) {\n                Some(_) => (origin.saturating_add(1), 0, String::new()),")]),
+    ("delta_jumps_to_same_item", "delta/scan.rs", "compute_delta loop-scan-smaller", [("match ack.checked_add(1) {\n                Some(next) => (origin, next, String::new()),", "match ack.checked_add(1) {\n                Some(_) => (origin, seq, String::new()),")]),
+    ("delta_jumps_over_origin", "delta/scan.rs", "compute_delta loop-scan-preserved", [("                    Some(next_origin) => (next_origin, 0,", "                    Some(next_origin) => (next_origin, 2,")]),
+    ("delta_restarts", "delta/scan.rs", "compute_delta loop-scan-init", [("match seq.checked_add(1) {\n            Some(next) => (origin, next, String::new()),", "match seq.checked_add(1) {\n            Some(next) => (NodeId::MIN, next, String::new()),")]),
+    ("delta_repeats_cursor", "delta/scan.rs", "compute_delta loop-scan-init", [("match seq.checked_add(1) {\n            Some(next) => (origin, next, String::new()),", "match seq.checked_add(1) {\n            Some(_) => (origin, seq, String::new()),")]),
+    ("delta_resumes_too_far", "delta/scan.rs", "compute_delta loop-scan-init", [("match seq.checked_add(1)", "match seq.checked_add(2)")]),
+    ("delta_resumes_over_origin", "delta/scan.rs", "compute_delta loop-scan-init", [("                Some(next_origin) => (next_origin, 0, String::new()),\n                None => {\n                    return", "                Some(next_origin) => (next_origin, 2, String::new()),\n                None => {\n                    return")]),
+    ("delta_cuts_within_seq", "delta/scan.rs", "compute_delta returns-then-bytes-max_bytes-clause-next", [("last != (origin, seq)", "last != (origin, seq) || last.1 == seq")]),
+    ("delta_cuts_between_origins_only", "delta/scan.rs", "compute_delta loop-scan-preserved-3", [("last != (origin, seq)", "last.0 != origin")]),
+    ("delta_stalls_on_large_entry", "delta/scan.rs", "compute_delta returns-then-bytes-max_bytes-clause-next", [("last_included.is_some_and", "last_included.or(Some((origin, 0))).is_some_and")]),
+    ("delta_one_entry_more", "delta/scan.rs", "compute_delta loop-scan-preserved-3", [("entries.len() >= max_entries", "entries.len() > max_entries")]),
+    ("delta_one_entry_less", "delta/scan.rs", "compute_delta returns-then-bytes-max_bytes-clause-next", [("entries.len() >= max_entries", "entries.len() + 1 >= max_entries")]),
+    ("delta_byte_limit_too_late", "delta/scan.rs", "compute_delta loop-scan-preserved-3", [("bytes + weight > max_bytes", "bytes > max_bytes")]),
+    ("delta_bytes_half_counted", "delta/scan.rs", "compute_delta loop-scan-preserved-3", [("bytes += weight", "bytes += weight / 2")]),
+    ("delta_cursor_of_next", "delta/scan.rs", "compute_delta returns-then-bytes-max_bytes-clause-next", [("last_included.unwrap_or((origin, seq))", "last_included.map(|_| (origin, seq)).unwrap_or((origin, seq))")]),
+    ("delta_cursor_of_first", "delta/scan.rs", "compute_delta loop-scan-preserved-3", [("last_included = Some((origin, seq));", "last_included = last_included.or(Some((origin, seq)));")]),
+    ("delta_cut_is_last", "delta/scan.rs", "expected type `true ≡ false`", [("last: false", "last: true")]),
+    ("delta_cut_without_page", "delta/scan.rs", "a tuple is checked against `elim known.filter.result", [("                    last: false,\n                }),", "                    last: false,\n                })\n                .filter(|page| page.last),")]),
+    ("delta_drops_entries", "delta/scan.rs", "compute_delta loop-scan-preserved-3", [("entries.push(entry.clone());", "entries.push(entry.clone());\n        if entry.value.is_none() {\n            entries.clear();\n        }")]),
+    ("weight_without_value", "delta/scan.rs", "entry_weight weight", [("entry.value.as_ref().map_or(0, |v| v.len()) + ", "")]),
+    ("own_seq_lowered", "ops/apply.rs", "max_own_seq held", [("*seq)", "seq.saturating_sub(1))")]),
+    ("own_seq_of_later_node", "ops/apply.rs", "max_own_seq held", [("self.id.checked_add(1)", "self.id.checked_add(2)")]),
+    ("own_seq_of_earlier_node", "ops/apply.rs", "max_own_seq held", [("Bound::Included((self.id,", "Bound::Included((NodeId::MIN,")]),
+    ("own_seq_without_any", "ops/apply.rs", "max_own_seq held", [(".unwrap_or(0)", ".unwrap_or(1)")]),
+    ("own_seq_from_the_middle", "ops/apply.rs", "max_own_seq greatest", [("Bound::Included((self.id, 0,", "Bound::Included((self.id, 9,")]),
     # Each function returns, for every input.
     ("beats_panics", "lww.rs", "lww-beats-panics_only_if", [("    match current {\n        Some(current)", "    assert!(candidate.meta.timestamp < i64::MAX);\n    match current {\n        Some(current)")]),
     ("set_panics", "ops/apply.rs", "CoreState-set-panics_only_if", [(NEXT_SEQ, "        if entry.meta.seq == u64::MAX {\n            panic!();\n        }\n" + NEXT_SEQ)]),
@@ -117,15 +145,15 @@ def refused_for(reason, said):
     """
     if reason in said:
         return True
-    proofs = (HERE / "wavekv/proofs/Lib.antt").read_text(encoding="utf-8").splitlines()
     failed = set()
     for error in said.split("\nerror: ")[1:]:
         title = error.splitlines()[0]
         if found := re.match(r"`(?:.*-)?(\w+)` has goals", title):
-            failed |= {f"{found[1]} {goal}" for goal in re.findall(r"^    goal (?:returns-clause-)?(\w+)", error, re.M)}
-        elif "the goal fails" in error and (found := re.search(r"--> proofs/Lib.antt:(\d+)", error)):
-            above = re.findall(r"^ *pub .*-(\w+)-returns-clause-(\w+) ", "\n".join(proofs[: int(found[1])]), re.M)
-            failed.add(" ".join(above[-1]))
+            failed |= {f"{found[1]} {goal}" for goal in re.findall(r"^    goal (?:returns-clause-)?([\w-]+)", error, re.M)}
+        elif "the goal fails" in error and (found := re.search(r"--> proofs/(\w+).antt:(\d+)", error)):
+            proofs = (HERE / f"wavekv/proofs/{found[1]}.antt").read_text(encoding="utf-8").splitlines()
+            above = re.findall(r"^ *pub (?:\w+-)+?impl-\w+-(\w+)-returns-clause-(\w+) |^ *pub \S+?-(compute_delta)-(\S+) ", "\n".join(proofs[: int(found[2])]), re.M)
+            failed |= {" ".join(part for part in above[-1] if part)} if above else set()
     return reason in failed
 
 

@@ -1,0 +1,36 @@
+//! What the contract of `compute_delta` gives for a whole round. Nothing here is a copy of a decision: this
+//! only asks for the next page until there is none, as the round in wavekv/src/sync.rs does.
+
+use super::scan::compute_delta;
+use crate::types::{Entry, NodeId};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// `paginate_complete` of formal/WavekvFormal/Delta.lean: the pages together are what is owed, in its order,
+/// with no gap. That is each held entry above the ack of its origin, and no other. None comes twice: `owed` has one
+/// entry for each item of the index, and a set has no item twice.
+pub fn all_pages(
+    store: &BTreeMap<String, Entry>,
+    index: &BTreeSet<(NodeId, u64, String)>,
+    acks: &HashMap<NodeId, u64>,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Vec<Entry>
+    requires indexed { specs.paging.IsIndexed store.now index.now }
+    requires words { specs.paging.Each specs.paging.IsWord (specs.paging.slots index.now) }
+    requires fits { specs.paging.weight (specs.paging.entries_of store.now (specs.paging.slots index.now)) < 2 ^ 64 }
+    ensures complete { result ≡ specs.paging.owed store.now index.now acks.now None }
+    ensures exact { (entry : _) → specs.Has entry result ↔ specs.paging.IsDue store.now acks.now entry }
+{
+    // Of what is called here, only `len` says that a set is in order.
+    index.len();
+    let mut entries = Vec::new();
+    let mut cursor = None;
+    loop {
+        let mut delta = compute_delta(store, index, acks, cursor, max_entries, max_bytes);
+        entries.append(&mut delta.entries);
+        match delta.page {
+            Some(page) => cursor = Some(page.cursor),
+            None => return entries,
+        }
+    }
+}

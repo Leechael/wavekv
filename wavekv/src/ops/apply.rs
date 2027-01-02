@@ -1,10 +1,11 @@
-//! How the core state takes an entry and raises an ack.
+//! How the core state takes an entry, raises an ack and recovers its own last seq.
 //!
 //! `formal/rattle` proves from this file which fields each function changes, and how. Its
 //! contracts for these functions have to change with them.
 
 use super::CoreState;
 use crate::types::{Entry, NodeId};
+use std::ops::Bound;
 
 impl CoreState {
     pub(super) fn index_remove_for_key(&mut self, key: &str) {
@@ -41,5 +42,20 @@ impl CoreState {
     pub fn bump_ack(&mut self, origin: NodeId, seq: u64) {
         let slot = self.acks.entry(origin).or_insert(0);
         *slot = (*slot).max(seq);
+    }
+
+    /// Highest seq this node has ever authored, recovered from the live index.
+    /// Replaces v1's scan over every log bucket plus the data map (RFC 3.7).
+    pub fn max_own_seq(&self) -> u64 {
+        let start = Bound::Included((self.id, 0, String::new()));
+        let end = match self.id.checked_add(1) {
+            Some(next) => Bound::Excluded((next, 0, String::new())),
+            None => Bound::Unbounded,
+        };
+        self.origin_index
+            .range((start, end))
+            .next_back()
+            .map(|(_, seq, _)| *seq)
+            .unwrap_or(0)
     }
 }

@@ -1,0 +1,405 @@
+-- The goals of delta/pages.rt: what the pages give together.
+from RattleGenerated.Prelude use ThisTarget
+mod Pages ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌≤◌
+from RattleGenerated.Prelude use ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr, Option, None, Some, List, Bool, true, false, [], ◌∷◌, ◌++◌, length, ⊤
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool, by_ordering
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq, list_cmp, nat_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, Each, has, keys, lookup
+from Rattle.wavekv.types use types-Entry as Entry, ops-CoreState as CoreState, delta-Delta as Delta, delta-PageInfo as PageInfo
+from Rattle.wavekv.crate.needs use
+    delta-pages-all_pages-loop-delta-init-goal,
+    delta-pages-all_pages-loop-delta-preserved-goal,
+    delta-pages-all_pages-loop-delta-smaller-goal,
+    delta-pages-all_pages-returns-in-None-clause-complete-goal,
+    delta-pages-all_pages-returns-in-None-clause-exact-goal,
+    ops-impl-CoreState-execute_set-returns-clause-indexed-goal
+from Rattle.wavekv.crate.proofs.Order use slot_itself, slot_same, text_itself, text_same
+from Rattle.wavekv.crate.proofs.Paging use Above, Climbs, climbs, entry_found, find_item, has_item
+from Rattle.wavekv.specs use Has, held, same_key, slot_held, slot_of
+from Rattle.wavekv.specs.Paging use
+    Acks, Data, Index, IsCut, IsDue, IsIndexed, IsNext, Slot, ack_in, entries_of, is_above, is_past, is_slot_of, keep, last_seq, owed, seq_of, slot_cmp, slots
+from std.List use append_assoc, append-nil
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌
+
+-- The item of an entry, for tests that read its origin and seq alone.
+abbrev slot_at : Entry → Slot
+slot_at entry = (entry.meta.node, entry.meta.seq, entry.key)
+
+abbrev IsFound : Data → Slot → Type 0
+IsFound store slot = (entry : Entry) × (lookup (list_cmp nat_cmp slot.2) store ≡ Some entry) × (slot ≡ slot_at entry)
+
+all_found : (store : Data) (index : Index) → IsIndexed store index → Ascends slot_cmp index → (front rest : List Slot)
+    → slots index ≡ front ++ rest → Each (IsFound store) rest
+all_found store index indexed ascends front [] is = tt
+all_found store index indexed ascends front (slot ∷ rest) is =
+    (entry_found store index slot indexed (has_item index front slot rest ascends is),
+      all_found store index indexed ascends (front ++ [ slot ]) rest (is ∙ sym (append_assoc front [ slot ] rest)))
+
+mod _ {A : Type 0} where
+  each_kept : (P : A → Type 0) (test : A → Bool) (list : List A) → Each P list → Each P (keep test list)
+  each_kept P test [] _ = tt
+  each_kept P test (x ∷ rest) all = by_bool (test x)
+      (λ is. subst (Each P) (sym (kept_first is)) (all.0, each_kept P test rest all.1))
+      (λ is. subst (Each P) (sym (left_out is)) (each_kept P test rest all.1))
+    where
+      kept_first : test x ≡ true → keep test (x ∷ rest) ≡ x ∷ keep test rest
+      kept_first is = grind only (is)
+      left_out : test x ≡ false → keep test (x ∷ rest) ≡ keep test rest
+      left_out is = grind only (is)
+
+  swapped : (f g : A → Bool) (list : List A) → keep f (keep g list) ≡ keep g (keep f list)
+  swapped f g [] = refl
+  swapped f g (x ∷ rest) = by_bool (f x)
+      (λ a. by_bool (g x) (λ b. grind only (a, b, swapped f g rest)) (λ b. grind only (a, b, swapped f g rest)))
+      (λ a. by_bool (g x) (λ b. grind only (a, b, swapped f g rest)) (λ b. grind only (a, b, swapped f g rest)))
+
+  narrowed : (f g : A → Bool) → ((x : A) → f x ≡ true → g x ≡ true) → (list : List A) → keep f (keep g list) ≡ keep f list
+  narrowed f g so [] = refl
+  narrowed f g so (x ∷ rest) = by_bool (f x)
+      (λ a. grind only (a, so x a, narrowed f g so rest))
+      (λ a. by_bool (g x) (λ b. grind only (a, b, narrowed f g so rest)) (λ b. grind only (a, b, narrowed f g so rest)))
+
+  joined_first : (P : A → Type 0) (xs ys : List A) → Each P (xs ++ ys) → Each P xs
+  joined_first P [] ys _ = tt
+  joined_first P (x ∷ xs) ys all = (all.0, joined_first P xs ys all.1)
+
+  joined_second : (P : A → Type 0) (xs : List A) (y : A) (ys : List A) → Each P (xs ++ y ∷ ys) → P y
+  joined_second P [] y ys all = all.0
+  joined_second P (x ∷ xs) y ys all = joined_second P xs y ys all.1
+
+-- An entry that is found keeps its place in the order.
+kept_entries : (store : Data) (cursor : Option (ℕ × ℕ)) (list : List Slot) → Each (IsFound store) list
+    → entries_of store (keep (is_past cursor) list) ≡ keep (λ entry. is_past cursor (slot_at entry)) (entries_of store list)
+kept_entries store cursor [] _ = refl
+kept_entries store cursor (slot ∷ rest) found =
+    let later = kept_entries store cursor rest found.1 in
+    let it = found.0 in
+    let here : is_past cursor slot ≡ is_past cursor (slot_at it.0) = ap (is_past cursor) it.2 in
+    by_bool (is_past cursor slot)
+      (λ is. grind only (is, here, it.1, later))
+      (λ is. grind only (is, here, it.1, later))
+
+abbrev IsBefore : Entry → Entry → Type 0
+IsBefore x y = is_past (Some (seq_of y)) (slot_at x) ≡ false
+
+abbrev Rises : List Entry → Type 0
+Rises [] = Unit
+Rises (entry ∷ rest) = Each (IsBefore entry) rest × Rises rest
+
+all_later : (store : Data) (entry : Entry) (slot : Slot) (list : List Slot) → slot ≡ slot_at entry → Above slot list → Each (IsFound store) list
+    → Each (IsBefore entry) (entries_of store list)
+all_later store entry slot [] _ _ _ = tt
+all_later store entry slot (next ∷ rest) is above found =
+    let it = found.0 in
+    let more : entries_of store (next ∷ rest) ≡ it.0 ∷ entries_of store rest = grind only (it.1) in
+    subst (Each (IsBefore entry)) (sym more) (grind only (is, it.2, above.0), all_later store entry slot rest is above.1 found.1)
+
+rises : (store : Data) (list : List Slot) → Climbs list → Each (IsFound store) list → Rises (entries_of store list)
+rises store [] _ _ = tt
+rises store (slot ∷ rest) climbs found =
+    let it = found.0 in
+    let more : entries_of store (slot ∷ rest) ≡ it.0 ∷ entries_of store rest = grind only (it.1) in
+    subst Rises (sym more)
+      (all_later store it.0 slot rest it.2 climbs.0 found.1, rises store rest climbs.1 found.1)
+
+-- What holds for each entry holds for the last one.
+at_last : (P : ℕ × ℕ → Type 0) (first : ℕ × ℕ) (es : List Entry) (last : ℕ × ℕ) → P first → Each (λ entry. P (seq_of entry)) es
+    → last_seq (Some first) es ≡ Some last → P last
+at_last P first [] last holds _ is = subst P (grind only (is)) holds
+at_last P first (e ∷ es) last _ all is = at_last P (seq_of e) es last all.0 all.1 is
+
+of_last : (P : ℕ × ℕ → Type 0) (es : List Entry) (last : ℕ × ℕ) → Each (λ entry. P (seq_of entry)) es → last_seq None es ≡ Some last → P last
+of_last P [] last _ is = absurd (grind only (is))
+of_last P (e ∷ es) last all is = at_last P (seq_of e) es last all.0 all.1 is
+
+-- The next page starts where this one ended.
+mod _ (last : ℕ × ℕ) where
+  abbrev follows : Entry → Bool
+  follows entry = is_past (Some last) (slot_at entry)
+
+  none_follow : (es : List Entry) → Rises es → last_seq None es ≡ Some last → Each (λ entry. follows entry ≡ false) es
+  none_follow [] _ _ = tt
+  none_follow (e ∷ []) _ is = (grind only (is), tt)
+  none_follow (e ∷ next ∷ es) rising is =
+      (at_last (λ (seq : ℕ × ℕ). is_past (Some seq) (slot_at e) ≡ false) (seq_of next) es last (rising.0).0 (rising.0).1 is,
+        none_follow (next ∷ es) rising.1 is)
+
+  before_next : (es : List Entry) (next : Entry) (rest : List Entry) → Rises (es ++ next ∷ rest)
+      → Each (λ entry. is_past (Some (seq_of next)) (entry.meta.node, entry.meta.seq, []) ≡ false) es
+  before_next [] next rest _ = tt
+  before_next (e ∷ es) next rest rising =
+      (grind only (joined_second (IsBefore e) es next rest rising.0), before_next es next rest rising.1)
+
+  rises_first : (es rest : List Entry) → Rises (es ++ rest) → Rises es
+  rises_first [] rest _ = tt
+  rises_first (e ∷ es) rest rising = (joined_first (IsBefore e) es rest rising.0, rises_first es rest rising.1)
+
+  rises_second : (es rest : List Entry) → Rises (es ++ rest) → Rises rest
+  rises_second [] rest rising = rising
+  rises_second (_ ∷ es) rest rising = rises_second es rest rising.1
+
+  drops : (es rest : List Entry) → Each (λ entry. follows entry ≡ false) es → keep follows (es ++ rest) ≡ keep follows rest
+  drops [] rest _ = refl
+  drops (e ∷ es) rest none = grind only (none.0, drops es rest none.1)
+
+  takes : (next : Entry) (rest : List Entry) → follows next ≡ true → Each (IsBefore next) rest → keep follows rest ≡ rest
+  takes next [] _ _ = refl
+  takes next (e ∷ rest) first later = grind only (first, later.0, takes next rest first later.1)
+
+  resumes : (es : List Entry) (next : Entry) (rest : List Entry) → Rises (es ++ next ∷ rest) → last_seq None es ≡ Some last
+      → last ≢ seq_of next → keep follows (es ++ next ∷ rest) ≡ next ∷ rest
+  resumes es next rest rising is other =
+      let not_after : is_past (Some (seq_of next)) (last.0, last.1, []) ≡ false =
+        of_last (λ (seq : ℕ × ℕ). is_past (Some (seq_of next)) (seq.0, seq.1, []) ≡ false) es last (before_next es next rest rising) is in
+      let first : follows next ≡ true =
+        by_bool (follows next) (λ it. it) (λ it. absurd (other (grind only (it, not_after)))) in
+      let later = rises_second es (next ∷ rest) rising in
+      drops es (next ∷ rest) (none_follow es (rises_first es (next ∷ rest) rising) is) ∙ grind only (first, takes next rest first later.0)
+
+each_past : (cursor : Option (ℕ × ℕ)) (list : List Entry) → Each (λ entry. is_past cursor (slot_at entry) ≡ true) (keep (λ entry. is_past cursor (slot_at entry)) list)
+each_past cursor [] = tt
+each_past cursor (e ∷ es) = by_bool (is_past cursor (slot_at e))
+    (λ is. subst (Each (λ entry. is_past cursor (slot_at entry) ≡ true)) (sym (kept_first is)) (is, each_past cursor es))
+    (λ is. subst (Each (λ entry. is_past cursor (slot_at entry) ≡ true)) (sym (left_out is)) (each_past cursor es))
+  where
+    kept_first : is_past cursor (slot_at e) ≡ true
+        → keep (λ entry. is_past cursor (slot_at entry)) (e ∷ es) ≡ e ∷ keep (λ entry. is_past cursor (slot_at entry)) es
+    kept_first is = grind only (is)
+    left_out : is_past cursor (slot_at e) ≡ false
+        → keep (λ entry. is_past cursor (slot_at entry)) (e ∷ es) ≡ keep (λ entry. is_past cursor (slot_at entry)) es
+    left_out is = grind only (is)
+
+past_both : (cursor : Option (ℕ × ℕ)) (last : ℕ × ℕ) → is_past cursor (last.0, last.1, []) ≡ true
+    → (slot : Slot) → is_past (Some last) slot ≡ true → is_past cursor slot ≡ true
+past_both None last _ slot _ = refl
+past_both (Some cursor) last first slot second = grind only (first, second)
+
+no_key : (cursor : Option (ℕ × ℕ)) (es : List Entry) → Each (λ entry. is_past cursor (slot_at entry) ≡ true) es
+    → Each (λ entry. is_past cursor (entry.meta.node, entry.meta.seq, []) ≡ true) es
+no_key cursor [] _ = tt
+no_key None (e ∷ es) all = (refl, no_key None es all.1)
+no_key (Some cursor) (e ∷ es) all = (all.0, no_key (Some cursor) es all.1)
+
+climbs_kept : (test : Slot → Bool) (list : List Slot) → Climbs list → Climbs (keep test list)
+climbs_kept test [] _ = tt
+climbs_kept test (slot ∷ rest) climbs = by_bool (test slot)
+    (λ is. subst Climbs (sym (kept_first is)) (each_kept (λ other. slot_cmp slot other ≡ Less) test rest climbs.0, climbs_kept test rest climbs.1))
+    (λ is. subst Climbs (sym (left_out is)) (climbs_kept test rest climbs.1))
+  where
+    kept_first : test slot ≡ true → keep test (slot ∷ rest) ≡ slot ∷ keep test rest
+    kept_first is = grind only (is)
+    left_out : test slot ≡ false → keep test (slot ∷ rest) ≡ keep test rest
+    left_out is = grind only (is)
+
+rises_kept : (test : Entry → Bool) (list : List Entry) → Rises list → Rises (keep test list)
+rises_kept test [] _ = tt
+rises_kept test (e ∷ rest) rising = by_bool (test e)
+    (λ is. subst Rises (sym (kept_first is)) (each_kept (IsBefore e) test rest rising.0, rises_kept test rest rising.1))
+    (λ is. subst Rises (sym (left_out is)) (rises_kept test rest rising.1))
+  where
+    kept_first : test e ≡ true → keep test (e ∷ rest) ≡ e ∷ keep test rest
+    kept_first is = grind only (is)
+    left_out : test e ≡ false → keep test (e ∷ rest) ≡ keep test rest
+    left_out is = grind only (is)
+
+mod _ (store : Data) (index : Index) (acks : Acks) (indexed : IsIndexed store index) (ascends : Ascends slot_cmp index) where
+  found : Each (IsFound store) (keep (is_above acks) (slots index))
+  found = each_kept (IsFound store) (is_above acks) (slots index) (all_found store index indexed ascends [] (slots index) refl)
+
+  owed_is : (cursor : Option (ℕ × ℕ))
+      → owed store index acks cursor ≡ keep (λ entry. is_past cursor (slot_at entry)) (entries_of store (keep (is_above acks) (slots index)))
+  owed_is cursor = ap (entries_of store) (swapped (is_above acks) (is_past cursor) (slots index))
+      ∙ kept_entries store cursor (keep (is_above acks) (slots index)) found
+
+  pub next_page : (cursor : Option (ℕ × ℕ)) (last : ℕ × ℕ) (es : List Entry) (next : Entry) (rest : List Entry)
+      → owed store index acks cursor ≡ es ++ next ∷ rest → last_seq None es ≡ Some last → last ≢ seq_of next
+      → owed store index acks (Some last) ≡ next ∷ rest
+  next_page cursor last es next rest is ends other =
+      let all = entries_of store (keep (is_above acks) (slots index)) in
+      let rising = rises store (keep (is_above acks) (slots index)) (climbs_kept (is_above acks) (slots index) (climbs index ascends)) found in
+      let here = rises_kept (λ entry. is_past cursor (slot_at entry)) all rising in
+      let page : keep (λ entry. is_past cursor (slot_at entry)) all ≡ es ++ next ∷ rest = sym (owed_is cursor) ∙ is in
+      let after : is_past cursor (last.0, last.1, []) ≡ true =
+        of_last (λ (seq : ℕ × ℕ). is_past cursor (seq.0, seq.1, []) ≡ true) es last
+          (no_key cursor es (joined_first (λ entry. is_past cursor (slot_at entry) ≡ true) es (next ∷ rest)
+            (subst (Each (λ entry. is_past cursor (slot_at entry) ≡ true)) page (each_past cursor all)))) ends in
+      owed_is (Some last)
+        ∙ sym (narrowed (follows last) (λ entry. is_past cursor (slot_at entry)) (λ entry. past_both cursor last after (slot_at entry)) all)
+        ∙ ap (keep (follows last)) page
+        ∙ resumes last es next rest (subst Rises page here) ends other
+
+-- ---- What is owed, one entry at a time
+
+due_sound : (store : Data) (acks : Acks) (entry : Entry) (list : List Slot) → Each (IsFound store) list
+    → Has entry (entries_of store (keep (is_above acks) (keep (is_past None) list))) → IsDue store acks entry
+due_sound store acks entry [] _ has = absurd has
+due_sound store acks entry (slot ∷ rest) found has =
+    let it = found.0 in
+    by_bool (is_above acks slot)
+      (λ above.
+        let more : entries_of store (keep (is_above acks) (keep (is_past None) (slot ∷ rest)))
+            ≡ it.0 ∷ entries_of store (keep (is_above acks) (keep (is_past None) rest)) = grind only (above, it.1) in
+        elim (subst (Has entry) more has) [
+          inl is ↦ subst (IsDue store acks) is
+            (subst (λ (slot : Slot). lookup (list_cmp nat_cmp slot.2) store ≡ Some it.0) it.2 it.1, grind only (above, it.2))
+        | inr later ↦ due_sound store acks entry rest found.1 later ])
+      (λ below. due_sound store acks entry rest found.1
+        (subst (λ list. Has entry (entries_of store list)) (left_out below) has))
+  where
+    left_out : is_above acks slot ≡ false → keep (is_above acks) (keep (is_past None) (slot ∷ rest)) ≡ keep (is_above acks) (keep (is_past None) rest)
+    left_out below = grind only (below)
+
+due_listed : (store : Data) (acks : Acks) (entry : Entry) (front rest : List Slot) → IsDue store acks entry
+    → Has entry (entries_of store (keep (is_above acks) (keep (is_past None) (front ++ slot_at entry ∷ rest))))
+due_listed store acks entry [] rest due =
+    let more : entries_of store (keep (is_above acks) (keep (is_past None) (slot_at entry ∷ rest)))
+        ≡ entry ∷ entries_of store (keep (is_above acks) (keep (is_past None) rest)) = grind only (due.0, due.1) in
+    subst (Has entry) (sym more) (inl refl)
+due_listed store acks entry (slot ∷ front) rest due =
+    further (due_listed store acks entry front rest due) (by_bool (is_above acks slot) (λ is. inl is) (λ is. inr is)) (lookup (list_cmp nat_cmp slot.2) store) refl
+  where
+    list : List Slot
+    list = keep (is_above acks) (keep (is_past None) (front ++ slot_at entry ∷ rest))
+    further : Has entry (entries_of store (keep (is_above acks) (keep (is_past None) (front ++ slot_at entry ∷ rest))))
+        → (is_above acks slot ≡ true) ⊎ (is_above acks slot ≡ false) → (held : Option Entry) → lookup (list_cmp nat_cmp slot.2) store ≡ held
+        → Has entry (entries_of store (keep (is_above acks) (keep (is_past None) (slot ∷ front ++ slot_at entry ∷ rest))))
+    further has (inr below) held is = subst (λ list. Has entry (entries_of store list)) (sym (grind only (below))) has
+    further has (inl above) None is = subst (Has entry) (sym (grind only (above, is))) has
+    further has (inl above) (Some it) is =
+        let more : entries_of store (keep (is_above acks) (keep (is_past None) (slot ∷ front ++ slot_at entry ∷ rest)))
+            ≡ it ∷ entries_of store (keep (is_above acks) (keep (is_past None) (front ++ slot_at entry ∷ rest))) = grind only (above, is) in
+        subst (Has entry) (sym more) (inr has)
+
+exactly : (store : Data) (index : Index) (acks : Acks) → IsIndexed store index → Ascends slot_cmp index → (entry : Entry)
+    → (Has entry (owed store index acks None) → IsDue store acks entry) × (IsDue store acks entry → Has entry (owed store index acks None))
+exactly store index acks indexed ascends entry =
+    (due_sound store acks entry (slots index) (all_found store index indexed ascends [] (slots index) refl),
+      λ due.
+        let listed : has (slot_cmp (slot_at entry)) index ≡ true =
+          indexed (slot_at entry) ∙ grind only (due.0, slot_itself (slot_at entry)) in
+        let at = find_item index (slot_at entry) listed in
+        subst (λ list. Has entry (entries_of store (keep (is_above acks) (keep (is_past None) list)))) (sym at.2)
+          (due_listed store acks entry at.0 at.1 due))
+
+-- ---- The round
+
+cut_at : (most_entries most_bytes : ℕ) (all : List Entry) (delta : Delta) (page : PageInfo) → delta.page ≡ Some page
+    → IsNext most_entries most_bytes all delta
+    → (next : Entry) × (rest : List Entry) × (all ≡ delta.entries ++ next ∷ rest) × (last_seq None delta.entries ≡ Some page.cursor)
+        × (page.cursor ≢ seq_of next)
+cut_at most_entries most_bytes all delta page is (rest, split, end) =
+    by_rest rest split (subst (λ page. elim page as (λ _. Type 0) [ None ↦ rest ≡ [] | Some page ↦ IsCut most_entries most_bytes delta.entries page rest ]) is end)
+  where
+    by_rest : (rest : List Entry) → all ≡ delta.entries ++ rest → IsCut most_entries most_bytes delta.entries page rest
+        → (next : Entry) × (rest : List Entry) × (all ≡ delta.entries ++ next ∷ rest) × (last_seq None delta.entries ≡ Some page.cursor)
+            × (page.cursor ≢ seq_of next)
+    by_rest [] _ never = absurd never
+    by_rest (next ∷ rest) split cut = (next, rest, split, cut.1, cut.2)
+
+at_end : (most_entries most_bytes : ℕ) (all : List Entry) (delta : Delta) → delta.page ≡ None → IsNext most_entries most_bytes all delta
+    → all ≡ delta.entries
+at_end most_entries most_bytes all delta is (rest, split, end) =
+    let none : rest ≡ [] =
+      subst (λ page. elim page as (λ _. Type 0) [ None ↦ rest ≡ [] | Some page ↦ IsCut most_entries most_bytes delta.entries page rest ]) is end in
+    split ∙ ap (λ rest. delta.entries ++ rest) none ∙ append-nil delta.entries
+
+not_longer : (es rest : List Entry) → length rest ≤ length (es ++ rest)
+not_longer [] rest = grind
+not_longer (e ∷ es) rest = grind only (not_longer es rest)
+
+progress : (es : List Entry) (last : ℕ × ℕ) (rest : List Entry) → last_seq None es ≡ Some last → length rest < length (es ++ rest)
+progress [] last rest is = absurd (grind only (is))
+progress (e ∷ es) last rest _ = grind only (not_longer es rest)
+
+mod _ {𝓁} where
+  pub delta-pages-all_pages-loop-delta-init : delta-pages-all_pages-loop-delta-init-goal {𝓁}
+  delta-pages-all_pages-loop-delta-init known = grind only (known.new-entries.ensures.value)
+
+  pub delta-pages-all_pages-loop-delta-preserved : delta-pages-all_pages-loop-delta-preserved-goal {𝓁}
+  delta-pages-all_pages-loop-delta-preserved known =
+      let store = known.args.store.now in
+      let index = known.args.index.now in
+      let acks = known.args.acks.now in
+      let page = known.in-Some.field-0 in
+      let asc = subst (λ (order : Slot → Slot → Ordering). Ascends order index) (fun_ext λ x. fun_ext λ y. grind) known.len.ensures.valid.ascends in
+      let cut = cut_at known.args.max_entries known.args.max_bytes (owed store index acks known.loop-delta.cursor) known.compute_delta-delta.result page
+          known.in-Some.is known.compute_delta-delta.ensures.next in
+      let resumed = next_page store index acks known.requires.indexed asc known.loop-delta.cursor page.cursor
+          known.compute_delta-delta.result.entries cut.0 cut.1 cut.2 cut.3 cut.4 in
+      known.loop-delta.invariant ∙ ap (λ rest. known.loop-delta.entries ++ rest) cut.2
+        ∙ sym (append_assoc known.loop-delta.entries known.compute_delta-delta.result.entries (cut.0 ∷ cut.1))
+        ∙ grind only (resumed, known.append.ensures.elements)
+
+  pub delta-pages-all_pages-loop-delta-smaller : delta-pages-all_pages-loop-delta-smaller-goal {𝓁}
+  delta-pages-all_pages-loop-delta-smaller known =
+      let store = known.args.store.now in
+      let index = known.args.index.now in
+      let acks = known.args.acks.now in
+      let page = known.in-Some.field-0 in
+      let asc = subst (λ (order : Slot → Slot → Ordering). Ascends order index) (fun_ext λ x. fun_ext λ y. grind) known.len.ensures.valid.ascends in
+      let cut = cut_at known.args.max_entries known.args.max_bytes (owed store index acks known.loop-delta.cursor) known.compute_delta-delta.result page
+          known.in-Some.is known.compute_delta-delta.ensures.next in
+      let resumed = next_page store index acks known.requires.indexed asc known.loop-delta.cursor page.cursor
+          known.compute_delta-delta.result.entries cut.0 cut.1 cut.2 cut.3 cut.4 in
+      grind only (ap (λ (list : List Entry). length list) resumed, ap (λ (list : List Entry). length list) cut.2,
+        progress known.compute_delta-delta.result.entries page.cursor (cut.0 ∷ cut.1) cut.3)
+
+  pub delta-pages-all_pages-returns-in-None-clause-complete : delta-pages-all_pages-returns-in-None-clause-complete-goal {𝓁}
+  delta-pages-all_pages-returns-in-None-clause-complete known =
+      grind only (known.append.ensures.elements, known.loop-delta.invariant,
+        at_end known.args.max_entries known.args.max_bytes (owed known.args.store.now known.args.index.now known.args.acks.now known.loop-delta.cursor)
+          known.compute_delta-delta.result known.in-None.is known.compute_delta-delta.ensures.next)
+
+  pub delta-pages-all_pages-returns-in-None-clause-exact : delta-pages-all_pages-returns-in-None-clause-exact-goal {𝓁}
+  delta-pages-all_pages-returns-in-None-clause-exact known entry =
+      let index = known.args.index.now in
+      let asc = subst (λ (order : Slot → Slot → Ordering). Ascends order index) (fun_ext λ x. fun_ext λ y. grind) known.len.ensures.valid.ascends in
+      let all : known.borrow-append-2.new ≡ owed known.args.store.now index known.args.acks.now None =
+        grind only (known.append.ensures.elements, known.loop-delta.invariant,
+          at_end known.args.max_entries known.args.max_bytes (owed known.args.store.now index known.args.acks.now known.loop-delta.cursor)
+            known.compute_delta-delta.result known.in-None.is known.compute_delta-delta.ensures.next) in
+      let both = exactly known.args.store.now index known.args.acks.now known.requires.indexed asc entry in
+      (λ has. both.0 (subst (Has entry) all has), λ due. subst (Has entry) (sym all) (both.1 due))
+
+-- ---- `set` keeps the index right
+
+by_slot : {P : Type 0} (found : Option Slot) (slot : Slot) → (found ≡ Some slot → P) → (found ≢ Some slot → P) → P
+by_slot None slot _ other = other (λ is. grind only (is))
+by_slot (Some it) slot same other = by_bool (is_eq (slot_cmp it slot))
+    (λ is. same (ap Some (slot_same it slot is)))
+    (λ not_it. other (λ is. grind only (is, not_it, slot_itself slot)))
+
+its_key : (state : CoreState) (key : List ℕ) (slot : Slot) → slot_held state key ≡ Some slot → slot.2 ≡ key
+its_key state key slot is = by_held (held state key) refl where
+  by_held : (found : Option Entry) → held state key ≡ found → slot.2 ≡ key
+  by_held None none = absurd (grind only (none, is))
+  by_held (Some entry) some = grind only (some, is)
+
+mod _ {𝓁} where
+  pub ops-impl-CoreState-execute_set-returns-clause-indexed : ops-impl-CoreState-execute_set-returns-clause-indexed-goal {𝓁}
+  ops-impl-CoreState-execute_set-returns-clause-indexed known indexed slot =
+      let entry = known.args.entry in
+      let old = known.args.self.old in
+      let new = known.args.self.new in
+      let gives = known.set.ensures in
+      by_bool (is_eq (slot_cmp slot (slot_of entry)))
+        (λ is. let same = slot_same slot (slot_of entry) is in
+          grind only (same, gives.holds, gives.indexes, is))
+        (λ not_it.
+          let other : slot ≢ slot_of entry = λ is. absurd (grind only (not_it, is, slot_itself slot)) in
+          by_bool (same_key slot.2 entry.key)
+            (λ same.
+              let key = text_same slot.2 entry.key same in
+              let gone : has (slot_cmp slot) new.origin_index ≡ false = by_slot (slot_held old entry.key) slot
+                (λ is. gives.frees slot is other)
+                (λ differs. gives.others slot differs other ∙ by_bool (has (slot_cmp slot) old.origin_index)
+                  (λ listed. let it = entry_found old.«data» old.origin_index slot indexed listed in
+                    absurd (differs (grind only (it.1, it.2, key))))
+                  (λ gone. gone)) in
+              grind only (gone, not_it, key, gives.holds))
+            (λ differs.
+              let apart : slot.2 ≢ entry.key = λ is. absurd (grind only (differs, is, text_itself entry.key)) in
+              gives.others slot (λ is. apart (its_key old entry.key slot is)) other
+                ∙ indexed slot ∙ grind only (gives.keeps slot.2 apart)))

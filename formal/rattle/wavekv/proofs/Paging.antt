@@ -1,0 +1,222 @@
+-- Lemmas on the scan of the index, for delta/scan.rs.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌+◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr, Bool, true, false, cond, Option, None, Some, List, [], ◌∷◌, ◌++◌, length
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool, by_ordering, chains
+from Rattle.core.specs.Sequences.Slice.Bound use Included, Unbounded
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, list_cmp, nat_cmp
+from Rattle.std.specs.Collections.BTree use Ascends, Each, has, keys, lookup, pick
+from Rattle.std.specs.Collections.KeyRanges use below, in_range, start_in, tie_as
+from Rattle.wavekv.types use types-Entry as Entry
+from Rattle.wavekv.crate.proofs.Order use slot_itself, slot_same, slot_total
+from Rattle.wavekv.specs.Paging use
+    Acks, Data, Index, IsIndexed, IsWithinFrom, IsWord, Slot, ack_in, entries_of, is_above, is_past, is_slot_of, keep, last_seq, may_end,
+    seq_of, slot_cmp, slots, weight, weight_of
+from native.List use drop, take-length
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ---- What `range(start..)` gives
+
+abbrev pub from_start : (Slot → Slot → Ordering) → Slot → List Slot → List Slot
+from_start _ _ [] = []
+from_start cmp start (slot ∷ rest) = pick (cmp start slot) (slot ∷ rest) (slot ∷ rest) (from_start cmp start rest)
+
+dropped : (cmp : Slot → Slot → Ordering) (start : Slot) (index : Index)
+    → keys (drop (length (below (tie_as Less (cmp start)) index)) index) ≡ from_start cmp start (keys index)
+dropped cmp start [] = refl
+dropped cmp start (first ∷ rest) =
+    by_ordering (cmp start first.0) (λ is. grind only (is)) (λ is. grind only (is)) (λ is. grind only (is, dropped cmp start rest))
+
+pub range_from : (cmp : Slot → Slot → Ordering) (start : Slot) (index : Index)
+    → keys (in_range cmp index (Included start) Unbounded) ≡ from_start cmp start (slots index)
+range_from cmp start index =
+    ap (λ list. keys (drop (start_in cmp index (Included start)) list)) (take-length index) ∙ dropped cmp start index
+
+pub split_at : (cmp : Slot → Slot → Ordering) (start : Slot) (list : List Slot)
+    → (front : List Slot) × (list ≡ front ++ from_start cmp start list)
+split_at cmp start [] = ([], refl)
+split_at cmp start (slot ∷ rest) =
+    by_ordering (cmp start slot)
+      (λ is. ([], grind only (is))) (λ is. ([], grind only (is)))
+      (λ is. let later = split_at cmp start rest in (slot ∷ later.0, grind only (is, later.1)))
+
+-- ---- The items in order
+
+abbrev pub Above : Slot → List Slot → Type 0
+Above slot list = Each (λ other. slot_cmp slot other ≡ Less) list
+
+abbrev pub Climbs : List Slot → Type 0
+Climbs [] = Unit
+Climbs (slot ∷ rest) = Above slot rest × Climbs rest
+
+pub above_keys : (slot : Slot) (index : Index) → Each (λ (it : Slot × Unit {0}). slot_cmp slot it.0 ≡ Less) index → Above slot (keys index)
+above_keys slot [] _ = tt
+above_keys slot (_ ∷ rest) above = (above.0, above_keys slot rest above.1)
+
+pub climbs : (index : Index) → Ascends slot_cmp index → Climbs (keys index)
+climbs [] _ = tt
+climbs (first ∷ rest) ascends = (above_keys first.0 rest ascends.0, climbs rest ascends.1)
+
+above_in : (slot : Slot) (front : List Slot) (item : Slot) (rest : List Slot) → Above slot (front ++ item ∷ rest) → slot_cmp slot item ≡ Less
+above_in slot [] item rest above = above.0
+above_in slot (_ ∷ front) item rest above = above_in slot front item rest above.1
+
+pub climbs_after : (front : List Slot) (item : Slot) (rest : List Slot) → Climbs (front ++ item ∷ rest) → Above item rest
+climbs_after [] item rest climbs = climbs.0
+climbs_after (_ ∷ front) item rest climbs = climbs_after front item rest climbs.1
+
+pub words_after : (front rest : List Slot) → Each IsWord (front ++ rest) → Each IsWord rest
+words_after [] rest words = words
+words_after (_ ∷ front) rest words = words_after front rest words.1
+
+pub has_item : (index : Index) (front : List Slot) (item : Slot) (rest : List Slot) → Ascends slot_cmp index
+    → keys index ≡ front ++ item ∷ rest → has (slot_cmp item) index ≡ true
+has_item [] [] item rest _ is = absurd (grind only (is))
+has_item [] (_ ∷ _) item rest _ is = absurd (grind only (is))
+has_item (first ∷ later) [] item rest ascends is = grind only (is, slot_itself item)
+has_item (first ∷ later) (slot ∷ front) item rest ascends is =
+    let here : first.0 ≡ slot = grind only (is) in
+    let there : keys later ≡ front ++ item ∷ rest = grind only (is) in
+    let less : slot_cmp first.0 item ≡ Less =
+      above_in first.0 front item rest (subst (Above first.0) there (above_keys first.0 later ascends.0)) in
+    grind only (less, slot_total.antisymm item first.0, has_item later front item rest ascends.1 there)
+
+pub find_item : (index : Index) (slot : Slot) → has (slot_cmp slot) index ≡ true
+    → (front : List Slot) × (rest : List Slot) × (keys index ≡ front ++ slot ∷ rest)
+find_item [] slot listed = absurd (grind only (listed))
+find_item (first ∷ later) slot listed =
+    by_ordering (slot_cmp slot first.0)
+      (λ is. absurd (grind only (is, listed)))
+      (λ is. ([], keys later, grind only (slot_same slot first.0 (grind only (is)))))
+      (λ is. let there = find_item later slot (grind only (is, listed)) in
+        (first.0 ∷ there.0, there.1, grind only (there.2)))
+
+pub keep_joined : {A : Type 0} (test : A → Bool) (xs ys : List A) → keep test (xs ++ ys) ≡ keep test xs ++ keep test ys
+keep_joined test [] ys = refl
+keep_joined test (x ∷ xs) ys = grind only (keep_joined test xs ys)
+
+pub kept_in : (test : Slot → Bool) (list front : List Slot) (item : Slot) (rest : List Slot) → keep test list ≡ front ++ item ∷ rest
+    → (test item ≡ true) × (before : List Slot) × (after : List Slot) × (list ≡ before ++ item ∷ after)
+kept_in test [] [] item rest is = absurd (grind only (is))
+kept_in test [] (_ ∷ _) item rest is = absurd (grind only (is))
+kept_in test (first ∷ list) [] item rest is =
+    by_bool (test first)
+      (λ yes. (grind only (yes, is), [], list, grind only (yes, is)))
+      (λ no. let later = kept_in test list [] item rest (grind only (no, is)) in
+        (later.0, first ∷ later.1, later.2, grind only (later.3)))
+kept_in test (first ∷ list) (x ∷ front) item rest is =
+    by_bool (test first)
+      (λ yes. let later = kept_in test list front item rest (grind only (yes, is)) in
+        (later.0, first ∷ later.1, later.2, grind only (later.3)))
+      (λ no. let later = kept_in test list (x ∷ front) item rest (grind only (no, is)) in
+        (later.0, first ∷ later.1, later.2, grind only (later.3)))
+
+-- ---- The start of a scan, and the items that are past the cursor
+
+abbrev reached : Slot → Slot → Bool
+reached start slot = pick (slot_cmp start slot) true true false
+
+keep_all : (test : Slot → Bool) (list : List Slot) → Each (λ slot. test slot ≡ true) list → keep test list ≡ list
+keep_all test [] _ = refl
+keep_all test (slot ∷ rest) all = grind only (all.0, keep_all test rest all.1)
+
+mod _ (test : Slot → Bool) (start : Slot) (agree : (slot : Slot) → IsWord slot → test slot ≡ reached start slot) where
+  later : (slot : Slot) → slot_cmp start slot ≢ Greater → (rest : List Slot) → Above slot rest → Each IsWord rest
+      → Each (λ slot. test slot ≡ true) rest
+  later slot before [] _ _ = tt
+  later slot before (next ∷ rest) above words =
+      (grind only (agree next words.0, before, above.0, chains slot_total start slot next), later slot before rest above.1 words.1)
+
+  pub keep_from : (list : List Slot) → Climbs list → Each IsWord list → keep test list ≡ from_start slot_cmp start list
+  keep_from [] _ _ = refl
+  keep_from (slot ∷ rest) climbs words =
+      let here = agree slot words.0 in
+      by_ordering (slot_cmp start slot)
+        (λ is. grind only (is, here, keep_all test rest (later slot (grind only (is)) rest climbs.0 words.1)))
+        (λ is. grind only (is, here, keep_all test rest (later slot (grind only (is)) rest climbs.0 words.1)))
+        (λ is. grind only (is, here, keep_from rest climbs.1 words.1))
+
+pub text_first : (key : List ℕ) → list_cmp nat_cmp [] key ≢ Greater
+text_first [] = grind
+text_first (_ ∷ _) = grind
+
+pub past_none : (slot : Slot) → IsWord slot → is_past None slot ≡ reached (0, 0, []) slot
+past_none slot _ = grind only (text_first slot.2)
+
+pub past_next : (origin seq : ℕ) (slot : Slot) → IsWord slot → is_past (Some (origin, seq)) slot ≡ reached (origin, seq + 1, []) slot
+past_next origin seq slot _ = grind only (text_first slot.2)
+
+pub past_origin : (origin seq : ℕ) → (seq + 1 < 2 ^ 64 → ⊥) → (slot : Slot) → IsWord slot
+    → is_past (Some (origin, seq)) slot ≡ reached (origin + 1, 0, []) slot
+past_origin origin seq full slot word = grind only (text_first slot.2, full, word)
+
+pub past_nothing : (origin seq : ℕ) → (seq + 1 < 2 ^ 64 → ⊥) → (origin + 1 < 2 ^ 32 → ⊥) → (list : List Slot) → Each IsWord list
+    → keep (is_past (Some (origin, seq))) list ≡ []
+past_nothing origin seq full last [] _ = refl
+past_nothing origin seq full last (slot ∷ rest) words =
+    grind only (full, last, words.0, past_nothing origin seq full last rest words.1)
+
+-- ---- Jumping over what an ack covers
+
+pub passed : (front : List Slot) (item : Slot) (rest : List Slot) (ack : ℕ) → Climbs (front ++ item ∷ rest) → item.1 ≤ ack
+    → keep (is_past (Some (item.0, ack))) (front ++ item ∷ rest) ≡ keep (is_past (Some (item.0, ack))) rest
+passed [] item rest ack climbs covered = grind only (covered)
+passed (slot ∷ front) item rest ack climbs covered =
+    grind only (covered, above_in slot front item rest climbs.0, passed front item rest ack climbs.1 covered)
+
+pub still_owed : (acks : Acks) (item : Slot) (rest : List Slot) → Above item rest
+    → keep (is_above acks) (keep (is_past (Some (item.0, ack_in acks item.0))) rest) ≡ keep (is_above acks) rest
+still_owed acks item [] _ = refl
+still_owed acks item (slot ∷ rest) above =
+    let here : is_above acks slot ≡ true → is_past (Some (item.0, ack_in acks item.0)) slot ≡ true =
+      λ owes. by_ordering (nat_cmp item.0 slot.0)
+        (λ is. grind only (is, owes, above.0))
+        (λ is. let same : item.0 ≡ slot.0 = grind only (is) in grind only (same, owes, ap (ack_in acks) same))
+        (λ is. absurd (grind only (is, above.0))) in
+    by_bool (is_above acks slot)
+      (λ owes. grind only (owes, here owes, still_owed acks item rest above.1))
+      (λ covered. by_bool (is_past (Some (item.0, ack_in acks item.0)) slot)
+        (λ past. grind only (covered, past, still_owed acks item rest above.1))
+        (λ past. grind only (covered, past, still_owed acks item rest above.1)))
+
+pub shorter : (test : Slot → Bool) (list : List Slot) → length (keep test list) ≤ length list
+shorter test [] = grind
+shorter test (slot ∷ rest) = grind only (shorter test rest)
+
+-- ---- Entries
+
+pub entry_found : (store : Data) (index : Index) (slot : Slot) → IsIndexed store index → has (slot_cmp slot) index ≡ true
+    → (entry : Entry) × (lookup (list_cmp nat_cmp slot.2) store ≡ Some entry) × (slot ≡ (entry.meta.node, entry.meta.seq, entry.key))
+entry_found store index slot indexed is_there = by_case (lookup (list_cmp nat_cmp slot.2) store) refl where
+  by_case : (found : Option Entry) → lookup (list_cmp nat_cmp slot.2) store ≡ found
+      → (entry : Entry) × (lookup (list_cmp nat_cmp slot.2) store ≡ Some entry) × (slot ≡ (entry.meta.node, entry.meta.seq, entry.key))
+  by_case None is = absurd (grind only (is, indexed slot, is_there))
+  by_case (Some entry) is =
+      (entry, is, slot_same slot (entry.meta.node, entry.meta.seq, entry.key) (grind only (is, indexed slot, is_there)))
+
+pub weight_joined : (xs ys : List Entry) → weight (xs ++ ys) ≡ weight xs + weight ys
+weight_joined [] ys = grind
+weight_joined (x ∷ xs) ys = grind only (weight_joined xs ys)
+
+pub lighter : (store : Data) (test : Slot → Bool) (list : List Slot) → weight (entries_of store (keep test list)) ≤ weight (entries_of store list)
+lighter store test [] = grind
+lighter store test (slot ∷ rest) = by_case (lookup (list_cmp nat_cmp slot.2) store) refl (lighter store test rest) where
+  by_case : (found : Option Entry) → lookup (list_cmp nat_cmp slot.2) store ≡ found
+      → weight (entries_of store (keep test rest)) ≤ weight (entries_of store rest)
+      → weight (entries_of store (keep test (slot ∷ rest))) ≤ weight (entries_of store (slot ∷ rest))
+  by_case None is less = grind only (is, less)
+  by_case (Some entry) is less = grind only (is, less)
+
+pub last_pushed : (before : Option (ℕ × ℕ)) (es : List Entry) (entry : Entry) → last_seq before (es ++ [ entry ]) ≡ Some (seq_of entry)
+last_pushed before [] entry = refl
+last_pushed before (e ∷ es) entry = last_pushed (Some (seq_of e)) es entry
+
+pub within_pushed : (max_entries max_bytes count bytes : ℕ) (before : Option (ℕ × ℕ)) (es : List Entry) (entry : Entry)
+    → IsWithinFrom count bytes before max_entries max_bytes es
+    → (may_end (last_seq before es) entry → (count + length es < max_entries) × (bytes + weight es + weight_of entry ≤ max_bytes))
+    → IsWithinFrom count bytes before max_entries max_bytes (es ++ [ entry ])
+within_pushed most_entries most_bytes count bytes before [] entry within fits =
+    ((λ ends. let it = fits ends in (grind only (it.0), grind only (it.1))), tt)
+within_pushed most_entries most_bytes count bytes before (e ∷ es) entry within fits =
+    (within.0, within_pushed most_entries most_bytes (count + 1) (bytes + weight_of e) (Some (seq_of e)) es entry within.1
+      (λ ends. let it = fits ends in (grind only (it.0), grind only (it.1))))
