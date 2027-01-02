@@ -5,10 +5,23 @@
 //! detection half: two replicas that have converged produce equal digests by
 //! construction, because LWW merge resolves every key to the same winning entry.
 
+mod encoding;
+
 use crate::types::Entry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+/// Takes the encoding of a state piece by piece.
+trait Sink {
+    fn take(&mut self, bytes: &[u8]);
+}
+
+impl Sink for Sha256 {
+    fn take(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+}
 
 /// SHA-256 over the canonical encoding of the replicated state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,27 +42,9 @@ impl StateDigest {
     /// indistinguishable here from one that lost it. See
     /// [`NodeState::collect_tombstone_garbage`](crate::node::NodeState::collect_tombstone_garbage)
     /// for what that costs and why neither obvious fix is taken.
-    ///
-    /// The encoding is length-prefixed at every variable-width field so that no two
-    /// distinct states can produce the same byte stream (e.g. a key `"ab"` with an
-    /// empty value cannot collide with a key `"a"` whose value is `"b"`).
     pub fn compute(data: &BTreeMap<String, Entry>) -> Self {
         let mut hasher = Sha256::new();
-        for (key, entry) in data {
-            hasher.update((key.len() as u32).to_le_bytes());
-            hasher.update(key.as_bytes());
-            hasher.update(entry.meta.node.to_le_bytes());
-            hasher.update(entry.meta.seq.to_le_bytes());
-            hasher.update(entry.meta.timestamp.to_le_bytes());
-            match &entry.value {
-                None => hasher.update([0x00]),
-                Some(value) => {
-                    hasher.update([0x01]);
-                    hasher.update((value.len() as u32).to_le_bytes());
-                    hasher.update(value);
-                }
-            }
-        }
+        encoding::encode(data, &mut hasher);
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&hasher.finalize());
         Self { hash }
