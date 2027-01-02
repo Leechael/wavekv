@@ -1,0 +1,68 @@
+//! The types and traits of wavekv/src/persist.rs. link.py compares them. The contracts of the two
+//! traits are assumed: they say what the log and the files have to do.
+
+pub mod in_flight;
+pub mod journal;
+pub mod replace;
+
+use crate::ops::StateOp;
+
+pub trait Log: Drop {
+    type Error: Drop;
+
+    ghost content: { Self → List specs.Op };
+    ghost is_synced: { Self → Type 0 };
+
+    fn read(&self) -> Result<Vec<StateOp>, Self::Error>
+        ensures all { (ops : _) → result ≡ Ok ops → ops ≡ content self.now };
+
+    fn append(&mut self, ops: &[StateOp]) -> Result<(), Self::Error>
+        ensures added { result ≡ Ok tt → content self.new ≡ content self.old ++ ops.now };
+
+    fn sync(&mut self) -> Result<(), Self::Error>
+        ensures same { result ≡ Ok tt → content self.new ≡ content self.old }
+        ensures synced { result ≡ Ok tt → is_synced self.new };
+
+    fn replace(&mut self, ops: &[StateOp], saved: Saved) -> Result<(), Self::Error>
+        ensures replaced { result ≡ Ok tt → (content self.new ≡ ops.now) × is_synced self.new }
+        ensures either { (content self.new ≡ ops.now) ⊎ (content self.new ≡ content self.old) };
+}
+
+pub trait Replacement {
+    type Error: Drop;
+
+    ghost stage: { Self → specs.Stage };
+
+    fn write(&mut self) -> Result<(), Self::Error>
+        ensures done { result ≡ Ok tt → stage self.new ≡ specs.Written };
+
+    fn sync(&mut self) -> Result<(), Self::Error>
+        requires ready { stage self.old ≡ specs.Written }
+        ensures done { result ≡ Ok tt → stage self.new ≡ specs.Synced };
+
+    fn set_aside(&mut self) -> Result<(), Self::Error>
+        requires ready { stage self.old ≡ specs.Synced }
+        ensures done { result ≡ Ok tt → stage self.new ≡ specs.Alone };
+
+    fn publish(&mut self) -> Result<(), Self::Error>
+        requires ready { stage self.old ≡ specs.Alone }
+        ensures done { result ≡ Ok tt → stage self.new ≡ specs.Published };
+
+    fn settle(&mut self) -> Result<(), Self::Error>
+        requires ready { stage self.old ≡ specs.Published }
+        ensures done { result ≡ Ok tt → stage self.new ≡ specs.Settled };
+}
+
+pub trait Snapshot: Replacement {}
+
+#[derive(Drop)]
+pub struct Journal<L: Drop> {
+    log: Option<L>,
+    tail: Option<Vec<StateOp>>,
+}
+
+#[derive(Drop)]
+pub struct Logged(Vec<StateOp>);
+
+#[derive(Drop)]
+pub struct Saved(());

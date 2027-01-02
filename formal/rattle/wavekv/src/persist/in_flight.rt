@@ -1,0 +1,20 @@
+//! What the contracts of journal.rs say together. Nothing here is a copy of a decision: this function
+//! only calls the linked ones, in the order in which wavekv/src/node.rs does.
+
+use super::{Journal, Log, Saved};
+use crate::ops::StateOp;
+
+/// A snapshot is encoded, `ops` are written in the meantime, and the snapshot is saved or not. The
+/// snapshot and the log give back every entry, whether or not the log was cut and if the cut failed.
+/// Without the snapshot, the log that wasn't cut does so alone. The log is taken as complete: one that
+/// lost its unsynced end in a power loss isn't covered.
+pub fn write_during_snapshot<L: Log>(journal: &mut Journal<L>, ops: Vec<StateOp>, saved: Option<Saved>) -> Result<(), L::Error>
+    requires idle { journal.old.tail ≡ None }
+    ensures both { (log : _) (new : _) (first : specs.State) → result ≡ Ok tt → journal.old.log ≡ Some log → journal.new.log ≡ Some new → (key : List ℕ) → specs.replayed (specs.replayed first (L-Log.content log)) (L-Log.content new) key ≡ specs.replayed first (L-Log.content log ++ ops) key }
+    ensures alone { (log : _) → result ≡ Ok tt → saved ≡ None → journal.old.log ≡ Some log → (new : _) × (journal.new.log ≡ Some new) × (L-Log.content new ≡ L-Log.content log ++ ops) }
+{
+    journal.begin();
+    journal.append(ops, true)?;
+    let _ = journal.finish(saved);
+    Ok(())
+}

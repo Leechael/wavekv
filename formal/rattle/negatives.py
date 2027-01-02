@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make one wrong edit at a time to wavekv/src. Each compiles, and verify.sh has to refuse it for the reason given.
+"""Make one wrong edit at a time to wavekv/src. verify.sh has to refuse it for the reason given, or rustc where that is the reason.
 
     negatives.py [PATTERN]    only the edits whose name matches
 
@@ -21,6 +21,9 @@ SPENT = "self.next_seq.max(entry.meta.seq.saturating_add(1))"
 NEXT_SEQ = f"        if entry.meta.node == self.id {{\n            self.next_seq = {SPENT};\n        }}\n"
 END = "        self.data.insert(entry.key.clone(), entry);\n"
 PLACE = "        self.place(entry);\n"
+ADD = "            log.append(&ops)?;\n"
+TAIL = "            if let Some(tail) = self.tail.as_mut() {\n                tail.extend_from_slice(&ops);\n            }\n"
+CUT = "(Some(log), Some(tail), Some(saved)) => log.replace(&tail, saved),"
 CLOSE = "                .remove(&(existing.meta.node, existing.meta.seq, key.to_string()));\n        }\n"
 REMOVE = "        self.data.remove(key);\n"
 REPORTED = "            let reported = *self.peer_acks.get(peer)?.get(&origin)?;\n"
@@ -131,12 +134,62 @@ EDITS = [
     ("encode_other_length", "digest/encoding.rs", "encode loop-key-preserved", [("value.len() as u32", "key.len() as u32")]),
     ("encode_inner_key", "digest/encoding.rs", "encode loop-key-preserved", [("out.take(key.as_bytes())", "out.take(entry.key.as_bytes())")]),
     ("encode_more_at_the_end", "digest/encoding.rs", "encode encoded", [("            }\n        }\n    }\n}", "            }\n        }\n    }\n    out.take(&[0x00]);\n}")]),
+    ("ack_invented", "ops/own_seq.rs", "ack_for returns", [("unwrap_or(0)", "unwrap_or(1)")]),
+    ("recover_without_ack", "ops/own_seq.rs", "recover_next_seq unused", [("self.max_own_seq().max(self.ack_for(self.id))", "self.max_own_seq()")]),
+    ("recover_without_index", "ops/own_seq.rs", "recover_next_seq unused", [("self.max_own_seq().max(self.ack_for(self.id))", "self.ack_for(self.id)")]),
+    ("recover_last_seq", "ops/own_seq.rs", "recover_next_seq unused", [("max_own + 1", "max_own")]),
+    ("recover_lowers", "ops/own_seq.rs", "recover_next_seq grows", [("self.next_seq.max(max_own + 1)", "max_own + 1")]),
+    ("recover_too_far", "ops/own_seq.rs", "recover_next_seq least", [("max_own + 1", "u64::MAX")]),
+    ("recover_drops_acks", "ops/own_seq.rs", "recover_next_seq rest", [("        if max_own > 0 {\n", "        self.peer_acks.clear();\n        if max_own > 0 {\n")]),
+    ("record_without_length", "wal/record.rs", "record_end inside", [("Some(at + LENGTH + len as u64)", "Some(at + len as u64)")]),
+    ("record_past_the_end", "wal/record.rs", "record_end inside", [("if len as u64 > room {", "if len as u64 > file_len {")]),
+    ("record_last_refused", "wal/record.rs", "record_end refused", [("if len as u64 > room {", "if len as u64 >= room {")]),
+    ("file_not_synced", "persist/replace.rs", "set_aside-requires-clause-ready", [("    file.sync()?;\n", "")]),
+    ("file_named_first", "persist/replace.rs", "publish-requires-clause-ready", [("    file.sync()?;\n    file.set_aside()?;\n    file.publish()?;\n", "    file.publish()?;\n    file.sync()?;\n    file.set_aside()?;\n")]),
+    ("file_not_set_aside", "persist/replace.rs", "publish-requires-clause-ready", [("    file.set_aside()?;\n", "")]),
+    ("file_error_ignored", "persist/replace.rs", "set_aside-requires-clause-ready", [("    file.sync()?;\n", "    let _ = file.sync();\n")]),
+    ("file_not_settled", "persist/replace.rs", "replace settled", [("    file.settle()\n", "    Ok(())\n")]),
+    ("saved_without_steps", "persist/replace.rs", "save settled", [("    replace(snapshot)?;\n", "    let _ = &snapshot;\n")]),
+    ("saved_after_error", "persist/replace.rs", "save settled", [("    replace(snapshot)?;\n", "    let _ = replace(snapshot);\n")]),
+    ("logged_ops_lost", "persist/journal.rs", "into_ops all", [("        self.0\n", "        Vec::new()\n")]),
+    ("new_forgets_log", "persist/journal.rs", "new fresh", [("Self { log, tail: None }", "Self { log: log.filter(|_| false), tail: None }")]),
+    ("read_nothing", "persist/journal.rs", "read all", [("Some(log) => Ok(Logged(log.read()?)),", "Some(log) => {\n                log.read()?;\n                Ok(Logged(Vec::new()))\n            }")]),
+    ("append_returns_none", "persist/journal.rs", "append same", [("        Ok(Logged(ops))\n    }\n\n    pub(crate) fn sync", "        Ok(Logged(Vec::new()))\n    }\n\n    pub(crate) fn sync")]),
+    ("append_not_logged", "persist/journal.rs", "append logged", [(ADD, "")]),
+    ("append_error_ignored", "persist/journal.rs", "append logged", [(ADD, "            let _ = log.append(&ops);\n")]),
+    ("append_not_synced", "persist/journal.rs", "append synced", [("if !defer {", "if defer {")]),
+    ("append_not_all_in_tail", "persist/journal.rs", "append follows", [("extend_from_slice(&ops)", "extend_from_slice(&ops[1..])")]),
+    ("append_restarts_tail", "persist/journal.rs", "append follows", [("                tail.extend", "                tail.clear();\n                tail.extend")]),
+    ("append_starts_tail", "persist/journal.rs", "append idle", [(TAIL, TAIL + "            if self.tail.is_none() {\n                self.tail = Some(ops.clone());\n            }\n")]),
+    ("append_tail_first", "persist/journal.rs", "append refused", [(TAIL, ""), (ADD, TAIL + ADD)]),
+    ("sync_nothing", "persist/journal.rs", "sync synced", [("Some(log) => log.sync(),", "Some(_) => Ok(()),")]),
+    ("sync_drops_tail", "persist/journal.rs", "sync tail", [("        match self.log.as_mut() {\n            Some(log) => log.sync(),", "        self.tail = None;\n        match self.log.as_mut() {\n            Some(log) => log.sync(),")]),
+    ("begin_twice", "persist/journal.rs", "begin refused", [("        if self.tail.is_some() {\n            return false;\n        }\n", "")]),
+    ("begin_never", "persist/journal.rs", "begin started", [("        true\n", "        false\n")]),
+    ("begin_without_tail", "persist/journal.rs", "begin tail", [("self.tail = Some(Vec::new());", "self.tail = None;")]),
+    ("finish_cuts_tail", "persist/journal.rs", "finish whole", [(CUT, CUT.replace("&tail", "&tail[..0]"))]),
+    ("finish_unsaved", "persist/journal.rs", "finish unsaved", [(CUT, "(Some(log), Some(tail), saved) => log.replace(&tail, saved.unwrap_or(Saved(()))),")]),
+    ("finish_never_cuts", "persist/journal.rs", "finish cut", [(CUT, "(Some(log), Some(_), Some(_)) => log.sync(),")]),
+    ("finish_keeps_tail", "persist/journal.rs", "finish idle", [("self.tail.take()", "self.tail.clone()")]),
+    ("finish_drops_log", "persist/journal.rs", "finish log", [("            _ => Ok(()),\n        }\n    }\n}", "            _ => {\n                self.log = None;\n                Ok(())\n            }\n        }\n    }\n}")]),
     # Each function returns, for every input.
     ("watermark_panics", "ops/gc.rs", "CoreState-watermark-panics_only_if", [(REPORTED, REPORTED + "            assert!(reported < u64::MAX);\n")]),
     ("beats_panics", "lww.rs", "lww-beats-panics_only_if", [("    match current {\n        Some(current)", "    assert!(candidate.meta.timestamp < i64::MAX);\n    match current {\n        Some(current)")]),
     ("set_panics", "ops/apply.rs", "CoreState-set-panics_only_if", [(NEXT_SEQ, "        if entry.meta.seq == u64::MAX {\n            panic!();\n        }\n" + NEXT_SEQ)]),
     ("ack_never_ends", "ops/apply.rs", "goal loop-seq-smaller", [("        let slot = self.acks", "        while seq == u64::MAX {}\n        let slot = self.acks")]),
+    # Outside of persist.rs and its two files, nothing can claim that the log or the disk has something.
+    ("apply_unlogged", "node.rs", "error[E0423]", [("let logged = self.append_durable(ops)?;", "self.append_durable(Vec::new())?;\n        let logged = Logged(ops);")]),
+    ("cut_unsaved", "node.rs", "error[E0423]", [("self.journal.finish(None).and(Err(err))", "self.journal.finish(Some(Saved(()))).and(Err(err))")]),
     # These stay outside of the proof, and link.py refuses them.
+    ("memory_only", "node.rs", "`execute_op(` is called 3 times", [("let logged = self.append_durable(ops)?;\n        self.apply(logged);", "for op in ops {\n            self.execute_op(op);\n        }")]),
+    ("log_past_the_journal", "node.rs", "`journal.sync(` is called 0 times", [("self.journal.sync()?;", "")]),
+    ("snapshot_not_synced", "node.rs", "`sync_all(` is called 6 times", [("        writer.get_ref().sync_all()?;\n", "        drop(writer);\n")]),
+    ("snapshot_folder_not_synced", "node.rs", "`sync_all(` is called 6 times", [("            File::open(parent)?.sync_all()?;\n", "            File::open(parent)?;\n")]),
+    ("log_folder_not_synced", "wal.rs", "`sync_all(` is called 6 times", [("            File::open(parent)?.sync_all()?;\n", "            File::open(parent)?;\n")]),
+    ("log_deleted_first", "wal.rs", "`self.replace_with_ops(` is called 0 times", [("        self.replace_with_ops(ops)\n", "        self.reset()?;\n        self.write_ops(ops)\n")]),
+    ("recover_never", "node.rs", "`state.recover_next_seq(` is called 1 times", [("        state.recover_next_seq();\n", "")]),
+    ("op_swapped", "ops.rs", "enum StateOp is not as in ops.rs", [("    Set(Entry),\n\n    /// Clear a key from storage (used for tombstone GC)\n    Clear(String),", "    Clear(String),\n\n    Set(Entry),")]),
+    ("step_added", "persist.rs", "trait Replacement is not as in persist.rs", [("pub(crate) trait Replacement {\n    type Error;\n", "pub(crate) trait Replacement {\n    type Error;\n\n    fn skip(&mut self) {}\n")]),
     ("fields_swapped", "types.rs", "struct Metadata is not as in types.rs", [("    pub node: NodeId,\n    pub seq: u64,", "    pub seq: u64,\n    pub node: NodeId,")]),
     ("eq_by_hand", "types.rs", "does not derive PartialEq", [("Deserialize, PartialEq, Eq, Hash)]\npub struct Metadata", "Deserialize, Eq, Hash)]\npub struct Metadata"), ("impl Metadata {", "impl PartialEq for Metadata {\n    fn eq(&self, other: &Self) -> bool {\n        self.seq == other.seq\n    }\n}\n\nimpl Metadata {")]),
     ("second_cmp", "types.rs", "`impl Metadata` has a method `cmp`", [("impl Metadata {", "impl Metadata {\n    pub fn cmp(&self, other: &Self) -> std::cmp::Ordering {\n        self.timestamp.cmp(&other.timestamp)\n    }\n")]),
@@ -162,8 +215,9 @@ def run(name, file, reason, changes):
         text = text.replace(old, new)
     path.write_text(text, encoding="utf-8")
     try:
-        if subprocess.run(["cargo", "check", "--quiet", "--lib"], cwd=SOURCE, capture_output=True, check=False).returncode:
-            return "DOES NOT COMPILE"
+        built = subprocess.run(["cargo", "check", "--quiet", "--lib"], cwd=SOURCE, capture_output=True, text=True, check=False)
+        if built.returncode:
+            return "refused" if reason in built.stderr else "DOES NOT COMPILE"
         checked = subprocess.run([HERE / "verify.sh"], capture_output=True, text=True, check=False)
     finally:
         path.write_text(original, encoding="utf-8")

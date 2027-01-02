@@ -78,6 +78,10 @@ contract fails there.
 | `ops/apply.rs` | `set` holds the entry and leaves other keys alone. It removes the index item of the entry that it replaces, adds the new one, and leaves the others, also where two keys share a `(node, seq)`. It raises `next_seq` past an own seq, and only for an own entry and only that far. `bump_ack` raises one ack to the maximum and never lowers it. For a seq of `u64::MAX`, which does not occur in normal operation, only the latter is stated. `clear` removes one key and its index item, and nothing else. No other field changes. `max_own_seq` is the highest own seq in the index, or 0. |
 | `ops/gc.rs` | What a GC call removes. `due` names a tombstone if and only if every peer reported an ack that reaches it and the call before found the same one covered, or if there are no peers. It never names a live entry, and no key twice. If there are peers, the marks that it leaves are all the covered tombstones of this call. `others` is the members without the node itself. |
 | `digest/encoding.rs` | `encode` gives exactly the documented bytes for each entry, in the order of the map, for keys and values shorter than 4 GiB. |
+| `ops/own_seq.rs` | After `recover_next_seq`, `next_seq` is above every own seq in the index and above the node's own ack. It is never lowered, and goes no further than that. This needs a free `u64` above them, see below, and the premise `words`. |
+| `persist/journal.rs` | An append that returns `Ok` has put the ops in the log, behind the others. Without `defer` they are synced, and while a snapshot is in flight they are in its tail too. Only these ops come back as `Logged`. One snapshot is in flight at a time. `finish` cuts the log down to the tail in exchange for a `Saved`, and doesn't touch it without one. |
+| `persist/replace.rs` | The steps by which a snapshot or a new log gets its name: write, sync, set the old file aside, rename, sync the folder. None is taken before the one that it needs has succeeded, and only after the last one is there a `Saved`. |
+| `wal/record.rs` | A record of the log is taken if and only if it ends inside of the file, and the next one starts where it ends. |
 
 Some theorems join these contracts. They are functions in `rattle/wavekv/src` that call the functions above
 and decide nothing themselves:
@@ -103,26 +107,39 @@ and decide nothing themselves:
   `TombstoneGc.lean` is about a whole cluster, and is only proved for the model.
 - `same_bytes` in `digest.rt`: two states have the same bytes if and only if they are the same. That different
   bytes give different SHA-256 hashes is assumed.
+- `write_during_snapshot` in `persist/in_flight.rt`: a snapshot is encoded, ops are logged in the meantime, and
+  the snapshot is saved or not. A start from the snapshot and the log gives back every entry. This holds if the
+  log was cut, if the cut failed, and if the node stopped before it, when the log repeats what the snapshot has.
+  The log has to be complete for this, see below.
+
+`persist.rs` has the types that carry this order into the rest of the code. `NodeState::apply` takes a
+`Logged`, and the log is replaced in exchange for a `Saved`. Other files can't write one down, so the plain
+mistakes don't compile: to apply ops as they are, or to cut the log after a snapshot failed. The types don't
+stop everything:
+
+- `execute_op` and `CoreState::execute` take a bare op. `link.py` counts their calls.
+- A `Journal` without a log gives a `Logged` too, and every type can implement `Snapshot`. Only tests would
+  fail if code used this to get around the log or the snapshot.
 
 To run it, put the [v0.1.0-preview.4 package](https://github.com/rattle-foundation/rattle/releases/tag/v0.1.0-preview.4)
 for Linux x86-64 on `PATH`. It also needs Python 3.11.
 
 ```sh
 formal/rattle/verify.sh      # a few seconds
-formal/rattle/negatives.py   # 115 wrong edits, each has to be refused; some minutes, not in CI
+formal/rattle/negatives.py   # 164 wrong edits, each has to be refused; some minutes, not in CI
 ```
 
 - `contracts/` has the contracts, one block for each function, and `specs/` the words they use.
 - `proofs/` has the proofs that Rattle doesn't find by itself. They name the steps of `set`, `clear`,
-  `index_remove_for_key`, `winner`, `place`, `max_own_seq`, `compute_delta`, `due` and `encode`, so a
-  harmless rewrite of these can need a new proof.
-- `src/types.rt`, `src/node.rt`, `src/ops.rt`, `src/delta.rt` and `src/digest.rt` repeat the types that these
-  files use.
+  `index_remove_for_key`, `winner`, `place`, `max_own_seq`, `compute_delta`, `due`, `encode`, `append` and
+  `finish`, so a harmless rewrite of these can need a new proof.
+- `src/types.rt`, `src/node.rt`, `src/ops.rt`, `src/delta.rt`, `src/digest.rt` and `src/persist.rt` repeat the
+  types and traits that these files use.
 - `link.py` adds the contracts. It also checks that the repeated types have the fields and derives of
-  the real ones, that cargo compiles these files and no second `beats`, `stamp`, `compare_entries`,
-  `compute_delta`, `entry_weight` or `cmp` of `Metadata`, and that the number of calls of `beats`, `stamp`,
-  `offer`, `into_entries`, `set`, `compute_delta`, `max_own_seq`, `clear`, `others`, `due` and
-  `encode` is as expected.
+  the real ones and the repeated traits their methods, that cargo compiles these files and no second
+  `beats`, `stamp`, `compare_entries`, `compute_delta`, `entry_weight` or `cmp` of `Metadata`, and that the number of calls of `beats`, `stamp`,
+  `offer`, `into_entries`, `set`, `compute_delta`, `clear`, `others`, `due`, `encode`, `record_end`,
+  `recover_next_seq` and the functions of `persist/` is as expected.
 
 ### When it fails
 
@@ -143,6 +160,26 @@ leave it alone.
 
 What this doesn't cover:
 
+- **The files themselves.** What a file does is assumed, in the contracts of the traits `Log` and
+  `Replacement` in `src/persist.rt`. An append that returns `Ok` is what a later start reads. A sync makes it
+  last. A step that returns `Ok` has done what its name says. A failed replacement of the log leaves the old
+  ops or the new ones. That `WriteAheadLog` and `PendingSnapshot` keep these promises is up to tests. They
+  stop after each step, open a copy of the folder and compare, and they cut and damage a log at every byte.
+  They also let the two renames and the cut of the log fail. No test sees whether a sync reaches the disk.
+  `link.py` counts the calls of `sync_all`, so none of them can go unnoticed.
+- **Which snapshot was saved.** A `Saved` isn't tied to the snapshot that it came from.
+  `write_during_snapshot` assumes that it is from the one in flight, and that this one holds what was in
+  memory when it began. `persist_to_disk` and `persist_inner` in `node.rs` see to that.
+- **A log that lost its end.** With `wal_sync_interval` the last ops may not be on disk. If a power loss takes
+  them after the snapshot is saved and before the log is cut, the shorter log is replayed over the newer
+  snapshot, and an older value can come back. `write_during_snapshot` says nothing about this case.
+- **An append that failed.** Nothing is said about what the log holds then, or about writes after it.
+- **The replay.** `write_during_snapshot` is about a replay that executes every op in the order of the log.
+  That `NodeState::apply` comes to the same is open. It leaves out ops that it finds to change nothing, and
+  it is not linked.
+- **More than entries.** The theorem is about what `Set` and `Clear` do to entries, not about members or
+  `next_seq`. Tests reopen a node and compare these.
+- **The last seqs.** `recover_next_seq` is proved for a node whose own seqs are all below `u64::MAX`.
 - **The loop of `merge_batch`.** It checks each entry for admission, calls `offer` for those it admits, and
   passes the winners through the WAL to `set`. The theorems are about entries that are all admitted, and
   `merge` repeats the order of these calls. The test
@@ -162,8 +199,8 @@ What this doesn't cover:
 - **The hasher.** `digest.rs` passes the bytes to SHA-256. Tests with fixed digests check this.
   `same_bytes` also assumes that an entry is held under its own key, and that keys and values are shorter
   than 4 GiB.
-- **The other callers.** `sync`, admission, the ack rules R1 to R5 and the WAL are not
-  proved here. `wavekv/tests/merge_rules.rs` and the other tests check how they use these functions, but
+- **The other callers.** `sync`, admission, the ack rules R1 to R5, the start of a node and the format of the
+  log are not proved here. `wavekv/tests/merge_rules.rs` and the other tests check how they use these functions, but
   only for the cases that they try.
 - **The Lean theorems.** Nothing proves that the Lean models and these contracts say the same. Only
   `convergence` and `paginate_complete` are proved for both.

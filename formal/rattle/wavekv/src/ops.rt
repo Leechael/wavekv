@@ -2,11 +2,37 @@
 
 pub mod apply;
 pub mod gc;
+pub mod own_seq;
 
 use crate::types::{Entry, Metadata, NodeId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub type Marks = HashMap<String, Metadata>;
+
+#[derive(Clone, Drop)]
+pub enum StateOp {
+    Set(Entry),
+    Clear(String),
+    UpdatePeerAck {
+        peer_id: NodeId,
+        ack_seq: u64,
+        monotonic: bool,
+    },
+    UpdateLocalAck {
+        peer_id: NodeId,
+        ack_seq: u64,
+        monotonic: bool,
+    },
+    PushPeerLog {
+        peer_id: NodeId,
+        entry: Entry,
+        max_entries: usize,
+    },
+    IncrementSeq,
+    SetNextSeq(u64),
+    AddPeer { peer_id: NodeId },
+    RemovePeer { peer_id: NodeId },
+}
 
 #[derive(Drop)]
 pub struct CoreState {

@@ -1,0 +1,9 @@
+@pub fn ack_for(&self, origin: NodeId) -> u64
+    ensures value { result ≡ specs.ack self.now origin }
+@pub(crate) fn recover_next_seq(&mut self)
+    requires words { specs.paging.Each specs.paging.IsWord (specs.paging.slots self.old.origin_index) }
+    requires room { specs.UsedBelow self.old (2 ^ 64 - 1) }
+    ensures unused { 0 < self.old.next_seq → specs.UsedBelow self.new self.new.next_seq }
+    ensures grows { self.old.next_seq ≤ self.new.next_seq }
+    ensures least { (bound : ℕ) → specs.UsedBelow self.old bound → self.new.next_seq ≤ max self.old.next_seq bound }
+    ensures rest { specs.SameAcks self.old self.new × (self.new.data ≡ self.old.data) × (self.new.origin_index ≡ self.old.origin_index) }

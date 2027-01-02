@@ -21,19 +21,25 @@ LINKED = {
     "node/winners": ("node.rs", "mod winners;", "node_winners.contracts"),
     "ops/apply": ("ops.rs", "mod apply;", "ops_apply.contracts"),
     "ops/gc": ("ops.rs", "mod gc;", "ops_gc.contracts"),
+    "ops/own_seq": ("ops.rs", "mod own_seq;", "ops_own_seq.contracts"),
+    "persist/journal": ("persist.rs", "mod journal;", "persist_journal.contracts"),
+    "persist/replace": ("persist.rs", "mod replace;", "persist_replace.contracts"),
+    "wal/record": ("wal.rs", "mod record;", "wal_record.contracts"),
 }
 TYPES = {
     "delta": ["struct PageInfo", "struct Delta"],
     "types": ["type NodeId", "struct Metadata", "struct Entry"],
     "node": ["struct Winners", "struct Change"],
-    "ops": ["struct CoreState", "type Marks"],
+    "ops": ["enum StateOp", "struct CoreState", "type Marks"],
     "digest": ["trait Sink"],
+    "persist": ["struct Journal", "struct Logged", "struct Saved"],
 }
+# Traits whose methods the linked files call
+TRAITS = {"persist": ["Log", "Replacement", "Snapshot"]}
 # How often the other files call a linked function. Code that stops calling one is no longer covered by its proof.
 # After a wanted change, correct the number.
 CALLS = {
     "compute_delta(": 3,
-    "max_own_seq(": 1,
     "beats(": 1,
     "stamp(": 1,
     "offer(": 1,
@@ -43,6 +49,22 @@ CALLS = {
     "core.others(": 1,
     "core.due(": 1,
     "encoding::encode(": 1,
+    # The log comes before the memory, and a snapshot before the log is cut.
+    "journal.read(": 1,
+    "journal.append(": 1,
+    "journal.sync(": 1,
+    "journal.begin(": 1,
+    "journal.finish(": 2,
+    "persist::save(": 1,
+    "persist::replace(": 1,
+    "core.execute(": 3,
+    "execute_op(": 2,
+    "core.recover_next_seq(": 1,
+    "state.recover_next_seq(": 2,
+    "record_end(": 1,
+    # No test sees a missing sync, or a log that is deleted before the new one has its name.
+    "sync_all(": 7,
+    "self.replace_with_ops(": 1,
 }
 # A second function of these names could be called instead. Of the methods, rustc refuses a second one.
 FREE = ["beats", "stamp", "compare_entries", "compute_delta", "entry_weight"]
@@ -70,7 +92,7 @@ def definition(text, name):
 def check_types():
     """Compare fields, and ask that production derives each trait that the proof uses."""
     for file, names in TYPES.items():
-        real, ours = production(SOURCE / f"{file}.rs"), production(PROOF / f"src/{file}.rt")
+        real, ours = production(SOURCE / f"{file}.rs"), production(PROOF / f"src/{file}.rt").replace("<L: Drop>", "<L>")
         for name in names:
             (fields, derives), (our_fields, our_derives) = definition(real, name), definition(ours, name)
             if fields != our_fields:
@@ -82,6 +104,24 @@ def check_types():
             written = set(re.findall(rf"^impl (\w+) for {name.split()[1]}\b", ours, re.M))
             if missing := (our_derives | written) - {"Drop"} - derives:
                 sys.exit(f"{name} in {file}.rs does not derive {', '.join(sorted(missing))}")
+
+
+def methods(text, name):
+    """The signatures of a trait's methods, without the clauses of a contract."""
+    found = re.findall(rf"^pub(?:\(crate\))? (trait {name}\b.*?(?:\{{\}}$|^\}}))", text, re.M | re.S)
+    if len(found) != 1:
+        sys.exit(f"{len(found)} definitions of the trait {name}")
+    body = re.sub(r"\n *ghost [^\n]*|\n *(?:requires|ensures) [^\n]*?(?=;?\n)", "", found[0])
+    return re.sub(r"\s+", " ", body)
+
+
+def check_traits():
+    """Compare the methods of the traits by which the linked files reach files."""
+    for file, names in TRAITS.items():
+        real, ours = production(SOURCE / f"{file}.rs"), production(PROOF / f"src/{file}.rt")
+        for name in names:
+            if (theirs := methods(real, name)) != (own := methods(ours.replace(": Drop", ""), name)):
+                sys.exit(f"trait {name} is not as in {file}.rs:\n{theirs}\n{own}")
 
 
 def check_uses():
@@ -157,6 +197,7 @@ def link(path, contract_file):
 def main():
     """Exit with a message at the first difference."""
     check_types()
+    check_traits()
     check_uses()
     for path, (_, _, file) in LINKED.items():
         link(path, file)

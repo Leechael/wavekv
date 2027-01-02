@@ -1,0 +1,4 @@
+@pub(crate) fn replace<F: Replacement>(file: &mut F) -> Result<(), F::Error>
+    ensures settled { result ≡ Ok tt → F-Replacement.stage file.new ≡ specs.Settled }
+@pub(crate) fn save<S: Snapshot>(snapshot: &mut S) -> Result<Saved, S::Error>
+    ensures settled { (saved : _) → result ≡ Ok saved → S-Replacement.stage snapshot.new ≡ specs.Settled }

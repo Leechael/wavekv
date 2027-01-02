@@ -4,4 +4,7 @@
 /wavekv/src/lww.rt
 /wavekv/src/node/winners.rt
 /wavekv/src/ops/
+/wavekv/src/persist/journal.rt
+/wavekv/src/persist/replace.rt
+/wavekv/src/wal/
 /wavekv/target/

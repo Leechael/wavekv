@@ -1,0 +1,3 @@
+//! The parent of wavekv/src/wal/record.rs
+
+pub mod record;
