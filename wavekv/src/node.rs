@@ -1280,7 +1280,10 @@ impl Node {
         data_dir: P,
         config: NodeConfig,
     ) -> Result<Self> {
-        let data_dir = data_dir.into();
+        let mut data_dir = data_dir.into();
+        if data_dir.as_os_str().is_empty() {
+            data_dir = PathBuf::from(".");
+        }
         let wal_path = data_dir.join(format!("node_{id}.wal"));
         let snapshot_path = data_dir.join(format!("node_{id}.snapshot"));
 
@@ -1288,7 +1291,17 @@ impl Node {
             fs_err::create_dir_all(parent)?;
         }
 
+        // Next to a snapshot, a log without a header may have lost data, and is refused below.
+        if !snapshot_path.exists()
+            && !snapshot_path.with_extension("snapshot.bak").exists()
+            && WriteAheadLog::remove_unfinished(&wal_path, id)?
+        {
+            warn!("removed {wal_path:?}, which an interrupted first start left without a header");
+        }
         let wal = WriteAheadLog::new(&wal_path, id)?;
+        // Without this a power loss can take a new log as a whole, with writes that were synced. An
+        // earlier start may have died before it got here.
+        File::open(&data_dir)?.sync_all()?;
         let existing_ops = wal.read_all_ops()?;
 
         let mut state = NodeState {

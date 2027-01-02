@@ -16,6 +16,9 @@ pub struct WalHeader {
     pub created_at: i64, // Timestamp when WAL was created
 }
 
+/// The bytes of `created_at` in an encoded header. A time in milliseconds needs them all.
+const TIME_LEN: usize = 9;
+
 impl WalHeader {
     const MAGIC: [u8; 4] = *b"WKVL";
     const VERSION: u32 = 1;
@@ -96,6 +99,36 @@ impl WriteAheadLog {
 
         wal.open_for_writing()?;
         Ok(wal)
+    }
+
+    /// Delete a log whose header was never written in full, and say if there was one.
+    ///
+    /// The header is on disk before the first record, so a crash leaves such a file only if
+    /// nothing was logged since it was created. Anything that isn't the beginning of this node's header stays.
+    pub(crate) fn remove_unfinished(file_path: &Path, node_id: NodeId) -> Result<bool> {
+        let header =
+            bincode::serde::encode_to_vec(WalHeader::new(node_id), bincode::config::standard())?;
+        let mut start = (header.len() as u32).to_le_bytes().to_vec();
+        start.extend_from_slice(&header);
+
+        let mut file = match File::open(file_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        if file.metadata()?.len() >= start.len() as u64 {
+            return Ok(false);
+        }
+        let mut found = Vec::new();
+        file.read_to_end(&mut found)?;
+        // The time at the end of the header is that of the crashed start.
+        let known = start.len() - TIME_LEN;
+        let compared = found.len().min(known);
+        if found[..compared] != start[..compared] {
+            return Ok(false);
+        }
+        fs::remove_file(file_path)?;
+        Ok(true)
     }
 
     fn open_for_writing(&mut self) -> Result<()> {
