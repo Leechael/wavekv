@@ -84,3 +84,94 @@ impl<L> Journal<L> {
         self.log.as_mut()
     }
 }
+
+#[cfg(test)]
+pub(crate) mod crash {
+    use super::{Replacement, Snapshot};
+    use fs_err as fs;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    /// Takes the steps of `file`, and after each one keeps a copy of the folder as a crash at that
+    /// moment would leave it. What wasn't synced may be lost in a crash, so until then there is a
+    /// second copy, in which the new content is cut in half, under whatever name it has by then.
+    pub(crate) struct Watched<F> {
+        pub(crate) file: F,
+        folder: PathBuf,
+        tmp_path: PathBuf,
+        unsynced: Option<Vec<u8>>,
+        pub(crate) left: Vec<TempDir>,
+    }
+
+    impl<F> Watched<F> {
+        pub(crate) fn new(file: F, folder: &Path, tmp_name: &str) -> Self {
+            let mut watched = Self {
+                file,
+                folder: folder.to_path_buf(),
+                tmp_path: folder.join(tmp_name),
+                unsynced: None,
+                left: Vec::new(),
+            };
+            watched.keep();
+            watched
+        }
+
+        fn keep(&mut self) {
+            self.left.push(self.copy(None));
+            if let Some(content) = &self.unsynced {
+                self.left.push(self.copy(Some(content)));
+            }
+        }
+
+        fn copy(&self, torn: Option<&Vec<u8>>) -> TempDir {
+            let to = tempfile::tempdir().unwrap();
+            for file in fs::read_dir(&self.folder).unwrap() {
+                let file = file.unwrap();
+                let mut content = fs::read(file.path()).unwrap();
+                if Some(&content) == torn {
+                    content.truncate(content.len() / 2);
+                }
+                fs::write(to.path().join(file.file_name()), content).unwrap();
+            }
+            to
+        }
+    }
+
+    impl<F: Replacement> Replacement for Watched<F> {
+        type Error = F::Error;
+
+        fn write(&mut self) -> Result<(), F::Error> {
+            self.file.write()?;
+            self.unsynced = Some(fs::read(&self.tmp_path).unwrap());
+            self.keep();
+            Ok(())
+        }
+
+        fn sync(&mut self) -> Result<(), F::Error> {
+            self.file.sync()?;
+            self.unsynced = None;
+            self.keep();
+            Ok(())
+        }
+
+        fn set_aside(&mut self) -> Result<(), F::Error> {
+            self.file.set_aside()?;
+            self.keep();
+            Ok(())
+        }
+
+        fn publish(&mut self) -> Result<(), F::Error> {
+            self.file.publish()?;
+            self.keep();
+            Ok(())
+        }
+
+        fn settle(&mut self) -> Result<(), F::Error> {
+            self.file.settle()?;
+            self.keep();
+            Ok(())
+        }
+    }
+
+    impl<F: Snapshot> Snapshot for Watched<F> {}
+}

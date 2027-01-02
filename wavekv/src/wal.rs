@@ -542,6 +542,7 @@ impl Drop for WriteAheadLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persist::crash::Watched;
     use crate::types::{Entry, Metadata};
 
     fn op(key: &str, seq: u64) -> StateOp {
@@ -691,5 +692,112 @@ mod tests {
             WriteAheadLog::new(&path, 1).is_err(),
             "a file without a valid WAL header must not be opened for appending"
         );
+    }
+
+    /// The ops of the log at `path`, in a form that can be compared.
+    fn ops_in(path: std::path::PathBuf) -> Vec<String> {
+        text(&WriteAheadLog::new(path, 1).unwrap().read_all_ops().unwrap())
+    }
+
+    fn text(ops: &[StateOp]) -> Vec<String> {
+        ops.iter().map(|op| format!("{op:?}")).collect()
+    }
+
+    /// Damage `bytes` of a log with three ops in every way that `damage` names, and ask for a
+    /// prefix of the ops: those in front of the damage, and nothing that was never written. What is
+    /// written after the recovery has to be there at the next start.
+    fn recovers_a_prefix(damage: impl Fn(&mut Vec<u8>, usize)) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node_1.wal");
+        let ops = [op("a", 1), op("b", 2), op("c", 3)];
+        // Where the header and each record end
+        let mut ends = Vec::new();
+        let mut wal = WriteAheadLog::new(&path, 1).unwrap();
+        ends.push(fs_err::metadata(&path).unwrap().len() as usize);
+        for op in &ops {
+            wal.write_op(op).unwrap();
+            ends.push(fs_err::metadata(&path).unwrap().len() as usize);
+        }
+        drop(wal);
+        let whole = fs_err::read(&path).unwrap();
+
+        for at in ends[0]..whole.len() {
+            let mut bytes = whole.clone();
+            damage(&mut bytes, at);
+            fs_err::write(&path, &bytes).unwrap();
+
+            let mut wal = WriteAheadLog::new(&path, 1).unwrap();
+            let mut read = text(&wal.read_all_ops().unwrap());
+            let in_front = ends[1..].iter().filter(|end| **end <= at).count();
+            assert!(read.len() >= in_front, "byte {at} cost an op before it");
+            assert_eq!(read, text(&ops)[..read.len()], "byte {at}");
+
+            wal.write_op(&op("later", 4)).unwrap();
+            drop(wal);
+            read.extend(text(&[op("later", 4)]));
+            assert_eq!(ops_in(path.clone()), read, "byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_log_cut_at_any_byte_gives_a_prefix() {
+        recovers_a_prefix(|bytes, at| bytes.truncate(at));
+    }
+
+    #[test]
+    fn a_log_with_any_byte_damaged_gives_a_prefix() {
+        for bits in [0x01, 0x80, 0xff] {
+            recovers_a_prefix(|bytes, at| bytes[at] ^= bits);
+        }
+    }
+
+    /// A crash while the log is replaced leaves the old ops or the new ones, and never a mix.
+    #[test]
+    fn a_crash_while_the_log_is_replaced_leaves_one_of_the_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = [op("a", 1), op("b", 2), op("c", 3)];
+        let path = wal_with(dir.path(), &old);
+        let mut wal = WriteAheadLog::new(&path, 1).unwrap();
+        let new_log = NewLog {
+            tmp_path: path.with_extension("wal.tmp"),
+            replacement: None,
+            old: &mut wal,
+            ops: &old[2..],
+        };
+        let mut watched = Watched::new(new_log, dir.path(), "node_1.wal.tmp");
+        persist::replace(&mut watched).unwrap();
+
+        let read: Vec<_> = watched
+            .left
+            .iter()
+            .map(|left| ops_in(left.path().join("node_1.wal")))
+            .collect();
+        let (before, after) = read.split_at(5);
+        assert!(before.iter().all(|ops| *ops == text(&old)), "{before:?}");
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().all(|ops| *ops == text(&old[2..])), "{after:?}");
+    }
+
+    /// The old log is open again after the rename failed, and takes writes.
+    #[test]
+    fn a_new_log_that_got_no_name_leaves_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = wal_with(dir.path(), &[op("a", 1)]);
+        let mut wal = WriteAheadLog::new(&path, 1).unwrap();
+        let mut new_log = NewLog {
+            tmp_path: path.with_extension("wal.tmp"),
+            replacement: None,
+            old: &mut wal,
+            ops: &[],
+        };
+        new_log.write().unwrap();
+        new_log.sync().unwrap();
+        new_log.set_aside().unwrap();
+        fs::remove_file(&new_log.tmp_path).unwrap();
+        assert!(new_log.publish().is_err());
+
+        wal.write_op(&op("b", 2)).unwrap();
+        drop(wal);
+        assert_eq!(keys_in(&path), ["a", "b"]);
     }
 }

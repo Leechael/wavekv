@@ -1854,3 +1854,160 @@ mod batch_admission_tests {
         );
     }
 }
+
+/// What the disk holds when the process or the machine stops. The proofs in formal/rattle cover the
+/// order of the steps, and these tests what the steps do to real files.
+#[cfg(test)]
+mod crash_tests {
+    use super::*;
+    use crate::persist::{crash::Watched, save};
+
+    /// What a restart must bring back.
+    fn all_of(node: &Node) -> (HashMap<String, Entry>, Vec<NodeId>, u64) {
+        let state = node.read();
+        (
+            state.get_all_including_tombstones(),
+            state.get_peers(),
+            state.get_next_seq(),
+        )
+    }
+
+    fn reopen(dir: &Path) -> Node {
+        Node::new_with_persistence(1, vec![2], dir).unwrap()
+    }
+
+    /// Writes before, during and after a snapshot, with no, one and two snapshots before it. Each
+    /// crash on the way has to give back everything.
+    #[test]
+    fn a_crash_at_any_step_of_a_snapshot_loses_nothing() {
+        for earlier in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let node = reopen(dir.path());
+            let put = |key: &str| node.write().put(key.into(), b"1".to_vec()).unwrap();
+            put("kept");
+            put("deleted");
+            for i in 0..earlier {
+                node.persist().unwrap();
+                put(&format!("after {i}"));
+            }
+            node.write().add_peer(3).unwrap();
+
+            let pending = node.write().begin_persist(true).unwrap().unwrap();
+            put("during");
+            node.write().delete("deleted".into()).unwrap();
+
+            let mut watched = Watched::new(pending, dir.path(), "node_1.snapshot.tmp");
+            let saved = save(&mut watched).unwrap();
+            assert_eq!(watched.left.len(), 7, "a step wasn't taken");
+            let expected = all_of(&node);
+            for (step, left) in watched.left.iter().enumerate() {
+                assert_eq!(
+                    all_of(&reopen(left.path())),
+                    expected,
+                    "{earlier} snapshots before, copy {step}"
+                );
+            }
+
+            node.write().finish_persist(Ok(saved)).unwrap();
+            put("after");
+            let expected = all_of(&node);
+            drop(node);
+            assert_eq!(all_of(&reopen(dir.path())), expected, "{earlier} before");
+        }
+    }
+
+    /// A start that a crash cut short, or a second crash before the next snapshot.
+    #[test]
+    fn a_snapshot_can_be_taken_from_what_a_crash_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = reopen(dir.path());
+        node.write().put("a".into(), b"1".to_vec()).unwrap();
+        node.persist().unwrap();
+        node.write().put("b".into(), b"1".to_vec()).unwrap();
+        let pending = node.write().begin_persist(true).unwrap().unwrap();
+        let mut watched = Watched::new(pending, dir.path(), "node_1.snapshot.tmp");
+        let _ = save(&mut watched).unwrap();
+
+        let expected = all_of(&node);
+        for (step, left) in watched.left.iter().enumerate() {
+            let again = reopen(left.path());
+            again.persist().unwrap();
+            drop(again);
+            assert_eq!(all_of(&reopen(left.path())), expected, "copy {step}");
+        }
+    }
+
+    /// The old snapshot and its backup can't be replaced, as they are folders with a file in them.
+    #[test]
+    fn a_snapshot_that_got_no_name_does_not_cut_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = reopen(dir.path());
+        node.write().put("a".into(), b"1".to_vec()).unwrap();
+        for name in ["node_1.snapshot", "node_1.snapshot.bak"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+            fs::write(dir.path().join(name).join("file"), b"").unwrap();
+        }
+        assert!(node.persist().is_err());
+        assert!(node.read().status().dirty);
+        node.write().put("b".into(), b"1".to_vec()).unwrap();
+        let expected = all_of(&node);
+        drop(node);
+        assert_eq!(all_of(&reopen(dir.path())), expected);
+    }
+
+    /// The new log can't be written, as a folder is in its way.
+    #[test]
+    fn a_log_that_was_not_cut_is_an_error_and_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = reopen(dir.path());
+        node.write().put("a".into(), b"1".to_vec()).unwrap();
+        let in_the_way = dir.path().join("node_1.wal.tmp");
+        fs::create_dir(&in_the_way).unwrap();
+        assert!(node.persist().is_err());
+        assert!(node.read().status().dirty, "nothing would try again");
+        node.write().put("b".into(), b"1".to_vec()).unwrap();
+        let expected = all_of(&node);
+        fs::remove_dir(&in_the_way).unwrap();
+        node.persist().unwrap();
+        drop(node);
+        assert_eq!(all_of(&reopen(dir.path())), expected);
+    }
+
+    /// Nothing of a write that the log refused is in memory, in the node's own ack, which tells
+    /// peers what they may ask for, or in the push queue.
+    #[test]
+    fn a_write_that_the_log_refused_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = NodeConfig {
+            coalesce_window: Some(std::time::Duration::from_secs(1)),
+            ..NodeConfig::default()
+        };
+        let node = Node::with_persistence_and_config(1, vec![2], dir.path(), config).unwrap();
+        node.write().put("held".into(), b"1".to_vec()).unwrap();
+        node.write().take_push_envelope().unwrap();
+        let seen = |node: &Node| {
+            let state = node.read();
+            (
+                state.get_all_including_tombstones(),
+                state.get_peers(),
+                state.acks_snapshot(),
+                state.data_bytes,
+            )
+        };
+        let before = seen(&node);
+
+        node.write().journal.log_mut().unwrap().close().unwrap();
+        assert!(node.write().put("new".into(), b"1".to_vec()).is_err());
+        assert!(node.write().put("held".into(), b"2".to_vec()).is_err());
+        assert!(node.write().delete("held".into()).is_err());
+        assert!(node.write().add_peer(3).is_err());
+        assert!(node.write().remove_peer(2).is_err());
+        assert_eq!(seen(&node), before);
+        assert!(node.write().take_push_envelope().is_none());
+        drop(node);
+        assert_eq!(
+            reopen(dir.path()).read().get_all_including_tombstones(),
+            before.0
+        );
+    }
+}
